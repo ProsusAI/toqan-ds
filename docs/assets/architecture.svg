@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 372" width="1200" height="372" role="img" aria-label="toqan-ds Architecture — Database-to-Any-Model Router">
+  <defs>
+    <clipPath id="archCardClip">
+      <rect x="2" y="2" width="1196" height="368" rx="24"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer warm-paper card -->
+  <g clip-path="url(#archCardClip)">
+    <rect x="2" y="2" width="1196" height="368" rx="24" fill="#F4F1EC"/>
+  </g>
+  <rect x="2" y="2" width="1196" height="368" rx="24" fill="none" stroke="#D4D0CB" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="36" font-family="ui-monospace, 'SF Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11" font-weight="500" letter-spacing="1.2" fill="#6E4A0A">ARCHITECTURE</text>
+  <text x="36" y="64" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="21" font-weight="400" letter-spacing="-0.3" fill="#211D1D">Database-to-Any-Model Router</text>
+
+  <!-- Status pill (official green-200 fill, high-contrast green-900 ink) -->
+  <g transform="translate(868, 34)">
+    <rect x="0" y="0" width="296" height="30" rx="15" fill="#BEE1BE"/>
+    <circle cx="24" cy="15" r="3.5" fill="#007118"/>
+    <text x="36" y="19" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0F2E10">Zero Lock-In · Strict event_time &lt; cutoff</text>
+  </g>
+
+  <!-- Hairline divider -->
+  <line x1="36" y1="80" x2="1164" y2="80" stroke="#D4D0CB" stroke-width="1"/>
+
+  <!-- COLUMN 1: Your Relational Database (Warm Cloth pillar) -->
+  <g transform="translate(36, 98)">
+    <rect x="0" y="0" width="312" height="248" rx="20" fill="#E9E5DE"/>
+    <text x="20" y="28" font-family="ui-monospace, 'SF Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5" font-weight="500" letter-spacing="0.9" fill="#6E4A0A">01 · YOUR RELATIONAL DATABASE</text>
+    <text x="20" y="48" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="400" fill="#211D1D">Multi-table timestamped schemas</text>
+
+    <!-- 2x2 Raised White table chips -->
+    <rect x="20" y="64" width="130" height="38" rx="8" fill="#FFFFFF"/>
+    <circle cx="36" cy="83" r="3.5" fill="#252BDD"/>
+    <text x="48" y="87" font-family="ui-monospace, 'SF Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="12.5" font-weight="500" fill="#211D1D">users</text>
+
+    <rect x="162" y="64" width="130" height="38" rx="8" fill="#FFFFFF"/>
+    <circle cx="178" cy="83" r="3.5" fill="#FF4D4D"/>
+    <text x="190" y="87" font-family="ui-monospace, 'SF Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="12.5" font-weight="500" fill="#211D1D">orders</text>
+
+    <rect x="20" y="112" width="130" height="38" rx="8" fill="#FFFFFF"/>
+    <circle cx="36" cy="131" r="3.5" fill="#02A929"/>
+    <text x="48" y="135" font-family="ui-monospace, 'SF Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="12.5" font-weight="500" fill="#211D1D">products</text>
+
+    <rect x="162" y="112" width="130" height="38" rx="8" fill="#FFFFFF"/>
+    <circle cx="178" cy="131" r="3.5" fill="#E1732F"/>
+    <text x="190" y="135" font-family="ui-monospace, 'SF Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="12.5" font-weight="500" fill="#211D1D">events</text>
+
+    <!-- Connectors footer -->
+    <rect x="20" y="164" width="272" height="66" rx="10" fill="#F4F1EC"/>
+    <text x="32" y="187" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="500" fill="#007118">Today</text>
+    <text x="76" y="187" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#211D1D">DuckDB · Parquet · Pandas</text>
+    <text x="32" y="212" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="500" fill="#6E4A0A">Ahead</text>
+    <text x="76" y="212" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="400" fill="#6E4A0A">Postgres · Snowflake · Databricks</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="356" y1="222" x2="383" y2="222" stroke="#211D1D" stroke-width="1.75" stroke-linecap="round"/>
+  <polyline points="377,216.5 384,222 377,227.5" fill="none" stroke="#211D1D" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- COLUMN 2: toqan-ds Core (Neutral Night pillar with Wordmark Ink sub-cards) -->
+  <g transform="translate(392, 98)">
+    <rect x="0" y="0" width="416" height="248" rx="20" fill="#121110"/>
+    <text x="20" y="28" font-family="ui-monospace, 'SF Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5" font-weight="500" letter-spacing="0.85" fill="#EDD1AA">02 · TOQAN-DS CORE · POINT-IN-TIME SANDBOX</text>
+
+    <!-- Authentic Magnet symbol mark (20px) -->
+    <g transform="translate(376, 13) scale(0.145)" aria-hidden="true">
+      <path d="M0 71.2373L24.4406 24.3855C46.8143 8.03559 69.9957 3.10318 100.57 0L143.686 50.3413L127.389 103.084C105.446 121.638 88.0581 126.883 57.4088 136.608C29.6789 113.217 16.416 99.1845 0 71.2373Z" fill="#FF4D4D"/>
+      <path d="M54.8047 35.6416C59.5593 40.282 64.0731 44.9164 66.888 50.3903C69.3172 45.0604 77.3719 37.0632 84.4069 35.0488C93.8742 34.8482 107.819 40.0958 115.531 49.1388C113.138 66.6917 104.915 87.7061 88.389 99.967L61.2997 99.8525C46.3443 89.7345 36.2045 79.327 29.4299 59.483C35.3312 46.0654 41.2143 38.0011 54.8047 35.6416Z" fill="#C20000"/>
+    </g>
+
+    <!-- Module 1 -->
+    <rect x="16" y="44" width="384" height="58" rx="10" fill="#211D1D"/>
+    <text x="30" y="67" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#F4F1EC">Hardened Zero-LLM DuckDB DFS</text>
+    <text x="30" y="88" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#EDD1AA">Single-pass multi-window temporal aggregations</text>
+    <rect x="342" y="54" width="44" height="22" rx="11" fill="#FF4D4D"/>
+    <text x="364" y="68.5" text-anchor="middle" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="500" fill="#121110">$0</text>
+
+    <!-- Module 2 -->
+    <rect x="16" y="110" width="384" height="58" rx="10" fill="#211D1D"/>
+    <text x="30" y="133" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#F4F1EC">Autonomous Relational Data Scientist</text>
+    <text x="30" y="154" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#EDD1AA">OpenAI · Anthropic · Gemini · Ollama · LiteLLM</text>
+    <rect x="318" y="120" width="68" height="22" rx="11" fill="#3E5CFF"/>
+    <text x="352" y="134.5" text-anchor="middle" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#FFFFFF">Any Key</text>
+
+    <!-- Module 3 -->
+    <rect x="16" y="176" width="384" height="58" rx="10" fill="#211D1D"/>
+    <text x="30" y="199" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="500" fill="#F4F1EC">6 Automated Leakage Gates</text>
+    <text x="30" y="220" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#EDD1AA">Strict event_time &lt; cutoff · fail-closed canary</text>
+    <rect x="316" y="186" width="70" height="22" rx="11" fill="#007118"/>
+    <text x="351" y="200.5" text-anchor="middle" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="500" fill="#FFFFFF">Verified</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="816" y1="222" x2="843" y2="222" stroke="#211D1D" stroke-width="1.75" stroke-linecap="round"/>
+  <polyline points="837,216.5 844,222 837,227.5" fill="none" stroke="#211D1D" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- COLUMN 3: Route to Any Model (Platform Blue pillar with Blue-800 sub-cards) -->
+  <g transform="translate(852, 98)">
+    <rect x="0" y="0" width="312" height="248" rx="20" fill="#252BDD"/>
+    <text x="20" y="28" font-family="ui-monospace, 'SF Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5" font-weight="500" letter-spacing="0.9" fill="#C5D5FF">03 · ROUTE TO ANY MODEL</text>
+
+    <!-- Target 1 -->
+    <rect x="16" y="44" width="280" height="58" rx="10" fill="#1C12BE"/>
+    <text x="30" y="67" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#FFFFFF">PFNs &amp; Tabular FMs</text>
+    <text x="30" y="88" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#C5D5FF">In-Context &amp; Pretrained Tabular FMs</text>
+
+    <!-- Target 2 -->
+    <rect x="16" y="110" width="280" height="58" rx="10" fill="#1C12BE"/>
+    <text x="30" y="133" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#FFFFFF">GBDTs &amp; AutoML</text>
+    <text x="30" y="154" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#C5D5FF">LightGBM · AutoGluon · XGBoost</text>
+
+    <!-- Target 3 -->
+    <rect x="16" y="176" width="280" height="58" rx="10" fill="#1C12BE"/>
+    <text x="30" y="199" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#FFFFFF">Decision Models &amp; Uplift</text>
+    <text x="30" y="220" font-family="'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="400" fill="#EDD1AA">Causal uplift &amp; policy routing</text>
+    <rect x="236" y="186" width="48" height="22" rx="11" fill="#EDD1AA"/>
+    <text x="260" y="200.5" text-anchor="middle" font-family="ui-monospace, 'SF Mono', 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5" font-weight="500" fill="#211D1D">v0.4+</text>
+  </g>
+</svg>

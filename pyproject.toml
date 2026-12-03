@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toqan-ds"
+version = "0.0.1"
+description = "Toqan DS — the open-source autonomous data scientist for relational databases (zero-LLM DuckDB DFS + provider-agnostic Autonomous Relational Data Scientist)."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Toqan DS Contributors"},
+]
+keywords = [
+    "autonomous-data-scientist",
+    "tabular",
+    "relational-learning",
+    "feature-engineering",
+    "deep-feature-synthesis",
+    "duckdb",
+    "sql-agent",
+    "temporal-leakage",
+    "lightgbm",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "duckdb>=1.0.0",
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scikit-learn>=1.3",
+    "scipy>=1.10",
+]
+
+[project.optional-dependencies]
+lgbm = [
+    "lightgbm>=4.0",
+]
+agent = [
+    "httpx>=0.25",
+    "lightgbm>=4.0",
+]
+litellm = [
+    "litellm>=1.40",
+    "httpx>=0.25",
+    "lightgbm>=4.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "httpx>=0.25",
+    "lightgbm>=4.0",
+]
+
+[project.scripts]
+toqan-ds = "toqan_ds.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/prosusai/toqan-ds"
+Issues = "https://github.com/prosusai/toqan-ds/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]

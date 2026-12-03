@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+
+# Testing & linters
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+
+# Data, local artifacts & secrets
+*.duckdb
+*.duckdb.wal
+*.parquet
+*.csv
+*.pkl
+*.joblib
+.env
+.env.*
+*.key
+*.pem
+.DS_Store

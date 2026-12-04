@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "toqan-ds"
-version = "0.0.1"
+version = "0.0.1.post1"
 description = "Toqan DS — the open-source autonomous data scientist for relational databases (zero-LLM DuckDB DFS + provider-agnostic Autonomous Relational Data Scientist)."
 readme = "README.md"
 license = {text = "Apache-2.0"}

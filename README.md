@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/hero.svg" alt="toqan-ds — The Autonomous Data Scientist for Relational Databases" width="100%" />
+  <img src="https://raw.githubusercontent.com/ProsusAI/toqan-ds/main/docs/assets/hero.svg" alt="toqan-ds — The Autonomous Data Scientist for Relational Databases" width="100%" />
 </p>
 
 <p align="center">
@@ -17,22 +17,27 @@
   <a href="#licensing-notice">Licensing</a>
 </p>
 
-**`toqan-ds`** is an autonomous data scientist for relational databases. Powered by DuckDB, it connects to your multi-table schemas, enforces strict point-in-time (`event_time < cutoff`) hygiene across 6 automated leakage gates, and routes clean feature tables into **any downstream model** (Tabular Foundation Models / Prior-Fitted Networks, AutoML, GBDTs, or Decision Models).
+**Turn any multi-table database into leak-free, prediction-ready inputs for any ML model** *(tabular models, foundation models, LLMs, or decision models)*.
+
+Most predictive models expect clean, point-in-time inputs, while real data lives across relational tables where hand-written joins are slow and easy to leak future data into. Unlike bespoke graph pipelines or black-box coding agents, **`toqan-ds`** runs locally on DuckDB (`$0` Deep Feature Synthesis, plus an optional LLM-powered autonomous Data Scientist mode), emits plain auditable SQL, never sends raw rows to an LLM, and verifies every feature with automated future-data leakage gates.
 
 ## Architecture
 
 <p align="center">
-  <img src="docs/assets/architecture.svg" alt="toqan-ds Architecture — Database-to-Any-Model Router" width="100%" />
+  <img src="https://raw.githubusercontent.com/ProsusAI/toqan-ds/main/docs/assets/architecture.svg" alt="toqan-ds Architecture — Database-to-Any-Model Router" width="100%" />
 </p>
 
 ## Quickstart
 
 ```bash
-# Option 1: Install directly from GitHub
-pip install "git+https://github.com/prosusai/toqan-ds.git@main"
+# Option 1: Install from PyPI (zero-key DuckDB DFS)
+pip install toqan-ds
+# Optional extras: LightGBM predictor or LLM agent mode
+pip install "toqan-ds[lgbm]"
+pip install "toqan-ds[agent]"
 
-# Option 2: Clone & editable install (with LightGBM extra)
-git clone https://github.com/prosusai/toqan-ds.git && cd toqan-ds && pip install -e ".[lgbm]"
+# Option 2: Install from source (clone & editable install)
+git clone https://github.com/ProsusAI/toqan-ds.git && cd toqan-ds && pip install -e ".[lgbm]"
 ```
 
 ```python
@@ -53,7 +58,7 @@ You can also run the standalone point-in-time leak canary (`verify_no_future_lea
 ## Roadmap
 
 <p align="center">
-  <img src="docs/assets/roadmap.svg" alt="toqan-ds Roadmap — v0.0.1 Shipped to v0.4+ Vision" width="100%" />
+  <img src="https://raw.githubusercontent.com/ProsusAI/toqan-ds/main/docs/assets/roadmap.svg" alt="toqan-ds Roadmap — v0.0.1 Shipped to v0.4+ Vision" width="100%" />
 </p>
 
 Reproducible multi-table benchmark suites and native tabular foundation model connectors will follow in subsequent releases. See **[`ROADMAP.md`](ROADMAP.md)** for detailed milestones and 100M+ row scaling plans, and **[`CITATIONS.md`](CITATIONS.md)** for academic references.

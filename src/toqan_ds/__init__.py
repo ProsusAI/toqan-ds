@@ -37,7 +37,7 @@ from .sql_agent.runner import SQLAgentResult, run_sql_feature_agent
 from .verify import LeakageCheckResult, LeakageError, blocking, run_agent_gates, verify_no_future_leakage
 from .world import Snapshot, SnapshotSpec, TableSpec, TaskSpec, infer_snapshot_spec, open_world
 
-__version__ = "0.0.1"
+__version__ = "0.0.1.post1"
 
 __all__ = [
     "AnthropicClient",

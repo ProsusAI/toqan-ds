@@ -69,6 +69,9 @@ def verify_no_future_leakage(
     cutoff_column: str,
     time_columns: dict[str, str],
     entity_key: str,
+    entity_table: str | None = None,
+    primary_keys: dict[str, str | None] | None = None,
+    foreign_keys: dict[str, dict[str, str]] | None = None,
     cutoffs: list[pd.Timestamp] | None = None,
     n_entities: int = 50,
     extreme_value: float = 999_999.0,
@@ -93,6 +96,8 @@ def verify_no_future_leakage(
         ex_all = examples
 
     ex_times = pd.to_datetime(ex_all[cutoff_column])
+    if isinstance(ex_times.dtype, pd.DatetimeTZDtype):
+        ex_times = ex_times.dt.tz_convert("UTC").dt.tz_localize(None)
     uniq = sorted(pd.Timestamp(c) for c in ex_times.dropna().unique())
     if not uniq:
         return LeakageCheckResult(passed=True, cutoffs_checked=[], planted_rows=0, changed_columns=[], details=[])
@@ -103,12 +108,18 @@ def verify_no_future_leakage(
         idxs = sorted({0, len(uniq) // 2, len(uniq) - 1})
         chosen = [uniq[i] for i in idxs]
 
-    snap_spec = infer_snapshot_spec(tables, dict(time_columns), key_columns=[entity_key])
+    snap_spec = infer_snapshot_spec(
+        tables,
+        dict(time_columns),
+        key_columns=[entity_key],
+        primary_keys=primary_keys,
+        foreign_keys=foreign_keys,
+    )
     spec = TaskSpec(
         task="leakage-canary",
         kind="binary",
         metric="auroc",
-        entity=entity_key,
+        entity=entity_table or entity_key,
         entity_key=entity_key,
         cutoffs={"train": chosen, "validation": [], "test": []},
     )
@@ -141,7 +152,10 @@ def verify_no_future_leakage(
         for tname, df in tables.items():
             tcol = time_columns.get(tname)
             if tcol and tcol in df.columns:
-                truncated_tables[tname] = df[pd.to_datetime(df[tcol]) < ts].copy()
+                tser = pd.to_datetime(df[tcol])
+                if isinstance(tser.dtype, pd.DatetimeTZDtype):
+                    tser = tser.dt.tz_convert("UTC").dt.tz_localize(None)
+                truncated_tables[tname] = df[tser < ts].copy()
             else:
                 truncated_tables[tname] = df
         after_trunc = builder(sub, truncated_tables)

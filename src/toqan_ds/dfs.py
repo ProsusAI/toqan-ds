@@ -26,9 +26,12 @@ Upgrades over legacy ``dfs-v1``:
 
 from __future__ import annotations
 
+import datetime
+import decimal
 import logging
 import os
 import re
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,6 +40,33 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_datetime64_any_dtype, is_numeric_dtype
 
+from .dfs_v3 import (
+    V3_COMPACT_MAX_FEATURES,
+    apply_dfs_v3_plan,
+    build_dfs_v3_features,
+)
+from .dfs_v3 import clean_dfs_v3_features as clean_dfs_v3_features
+from .fm_preprocess import (
+    FM_CLIP_LOWER_Q as FM_CLIP_LOWER_Q,
+)
+from .fm_preprocess import (
+    FM_CLIP_UPPER_Q as FM_CLIP_UPPER_Q,
+)
+from .fm_preprocess import (
+    FM_LOG_MAX_THRESHOLD as FM_LOG_MAX_THRESHOLD,
+)
+from .fm_preprocess import (
+    FM_SKEW_MAX_THRESHOLD as FM_SKEW_MAX_THRESHOLD,
+)
+from .fm_preprocess import (
+    FM_SKEW_THRESHOLD as FM_SKEW_THRESHOLD,
+)
+from .fm_preprocess import (
+    RobustFMPreprocessor as RobustFMPreprocessor,
+)
+from .fm_preprocess import (
+    fit_transform_fm_safe as fit_transform_fm_safe,
+)
 from .world import (
     FORBIDDEN,
     IDENT,
@@ -74,6 +104,13 @@ def _quote(ident: str) -> str:
     return '"' + ident.replace('"', '""') + '"'
 
 
+def _to_naive_timestamps(series: pd.Series) -> pd.Series:
+    ts = pd.to_datetime(series)
+    if isinstance(ts.dtype, pd.DatetimeTZDtype):
+        return ts.dt.tz_convert("UTC").dt.tz_localize(None)
+    return ts
+
+
 def _entity_key(
     examples: pd.DataFrame,
     tables: dict[str, pd.DataFrame],
@@ -86,6 +123,9 @@ def _entity_key(
             return k
     for k in keys:
         if k in examples.columns and any(k in df.columns for df in tables.values()):
+            return k
+    for k in keys:
+        if k in examples.columns:
             return k
     ex_cols = [c for c in examples.columns if c != "row_id" and SAFE_COL_RE.match(str(c))]
     for c in ex_cols:
@@ -106,12 +146,20 @@ def _profile_table_columns(
 ) -> dict[str, str]:
     """Infer column types (number/boolean/category/id/date/list) strictly on training-world rows."""
     if time_col and cutoff is not None and time_col in frame.columns:
-        sub = frame[frame[time_col] < cutoff]
+        tser = _to_naive_timestamps(frame[time_col])
+        cut_ts = pd.Timestamp(cutoff)
+        if cut_ts.tzinfo is not None:
+            cut_ts = cut_ts.tz_convert("UTC").tz_localize(None)
+        idx = np.flatnonzero((tser < cut_ts).to_numpy(dtype=bool, na_value=False))
+        if len(idx) > PROFILE_SAMPLE_ROWS:
+            step = max(1, len(idx) // PROFILE_SAMPLE_ROWS)
+            idx = idx[::step][:PROFILE_SAMPLE_ROWS]
+        sub = frame if len(idx) == len(frame) else frame.iloc[idx]
+    elif len(frame) > PROFILE_SAMPLE_ROWS:
+        step = max(1, len(frame) // PROFILE_SAMPLE_ROWS)
+        sub = frame.iloc[::step].head(PROFILE_SAMPLE_ROWS)
     else:
         sub = frame
-    if len(sub) > PROFILE_SAMPLE_ROWS:
-        step = max(1, len(sub) // PROFILE_SAMPLE_ROWS)
-        sub = sub.iloc[::step].head(PROFILE_SAMPLE_ROWS)
 
     types: dict[str, str] = {}
     for col in frame.columns:
@@ -132,13 +180,27 @@ def _profile_table_columns(
             nonnull = s.dropna()
             if len(nonnull) == 0:
                 continue
-            vals = nonnull.to_numpy(dtype=float, copy=False)
+            vals = nonnull.to_numpy(dtype=np.float64, na_value=np.nan)
             finite = vals[np.isfinite(vals)]
             if len(finite) > 0 and np.all((finite == 0.0) | (finite == 1.0)):
                 types[col] = "boolean"
             else:
                 types[col] = "number"
         else:
+            sample_obj = s.dropna().head(32)
+            if len(sample_obj) > 0:
+                obj_types = {type(v) for v in sample_obj}
+                if all(issubclass(t, (decimal.Decimal, int, float)) and not issubclass(t, bool) for t in obj_types) and any(
+                    issubclass(t, decimal.Decimal) for t in obj_types
+                ):
+                    types[col] = "number"
+                    continue
+                if all(issubclass(t, (datetime.date, datetime.datetime, pd.Timestamp)) for t in obj_types):
+                    types[col] = "date"
+                    continue
+                if all(issubclass(t, uuid.UUID) for t in obj_types):
+                    types[col] = "id"
+                    continue
             try:
                 distinct = int(s.nunique(dropna=True))
             except TypeError:
@@ -156,22 +218,69 @@ def _profile_table_columns(
     return types
 
 
-def _find_child_tables(snap: Snapshot, entity_key: str) -> list[tuple[str, str]]:
-    """Return sorted (child_table_name, link_col) for every timed table linking to ``entity_key``."""
+def _find_child_tables(
+    snap: Snapshot,
+    entity_key: str,
+    entity_table: str | None = None,
+) -> list[tuple[str, str]]:
+    """Return sorted (child_table_name, link_col) for every timed table linking to the entity."""
     children: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    use_explicit = bool(entity_table and entity_table in snap.spec.tables)
     for name in sorted(snap.spec.feature_tables()):
         tspec = snap.spec.tables[name]
         if tspec.time is None:
             continue
         frame = snap.frames[name]
-        if entity_key in frame.columns and entity_key != tspec.time:
-            children.append((name, entity_key))
+        if use_explicit:
+            matched_links = [
+                fk_col
+                for fk_col, target in sorted(tspec.links.items())
+                if target == entity_table and fk_col in frame.columns and fk_col != tspec.time
+            ]
+            if matched_links:
+                for fk_col in matched_links:
+                    if (name, fk_col) not in seen:
+                        children.append((name, fk_col))
+                        seen.add((name, fk_col))
+                continue
+            if name == entity_table and tspec.key and tspec.key in frame.columns and tspec.key != tspec.time:
+                children.append((name, tspec.key))
+                seen.add((name, tspec.key))
+                continue
+            # Fallback only if entity_key is NOT this table's own primary key
+            if entity_key in frame.columns and entity_key != tspec.time and entity_key != tspec.key:
+                children.append((name, entity_key))
+                seen.add((name, entity_key))
+        else:
+            if entity_key in frame.columns and entity_key != tspec.time:
+                children.append((name, entity_key))
+                seen.add((name, entity_key))
     return children
 
 
-def _find_entity_lookup_tables(snap: Snapshot, entity_key: str) -> list[str]:
-    """Static lookup tables keyed directly by ``entity_key``."""
+def _find_entity_lookup_tables(
+    snap: Snapshot,
+    entity_key: str,
+    entity_table: str | None = None,
+) -> list[str]:
+    """Static lookup tables keyed directly by the entity."""
     lookups: list[str] = []
+    use_explicit = bool(entity_table and entity_table in snap.spec.tables)
+    if use_explicit:
+        espec = snap.spec.tables[entity_table]
+        if espec.time is None and espec.key and espec.key in snap.frames[entity_table].columns:
+            lookups.append(entity_table)
+        for name in sorted(snap.spec.feature_tables()):
+            if name == entity_table:
+                continue
+            tspec = snap.spec.tables[name]
+            if tspec.time is not None:
+                continue
+            if tspec.key == entity_key and str(tspec.key).lower() != "id":
+                lookups.append(name)
+        return lookups
+
     for name in sorted(snap.spec.feature_tables()):
         tspec = snap.spec.tables[name]
         if tspec.time is not None:
@@ -198,7 +307,7 @@ def _select_adaptive_windows(
         tcol = snap.spec.tables[cname].time
         if not tcol or tcol not in snap.frames[cname].columns:
             continue
-        ts = snap.frames[cname][tcol]
+        ts = _to_naive_timestamps(snap.frames[cname][tcol])
         valid = ts[ts < last_train_cutoff]
         if len(valid) > 0:
             min_times.append(pd.Timestamp(valid.min()))
@@ -262,6 +371,7 @@ def _build_duckdb_dfs_sql(plan: dict[str, Any]) -> str:
     # Static entity lookup attributes (including safe list length / first element extraction)
     for l_idx, lkp in enumerate(lookups):
         tname = lkp["table"]
+        lkp_key = lkp.get("key") or entity_key
         col_types_lkp: dict[str, str] = (
             lkp["column_types"]
             if "column_types" in lkp
@@ -287,17 +397,21 @@ def _build_duckdb_dfs_sql(plan: dict[str, Any]) -> str:
                     added_lkp = True
         if added_lkp:
             joins.append(
-                f"LEFT JOIN {_quote(tname)} {alias} ON {alias}.{_quote(entity_key)} = ex.entity_key"
+                f"LEFT JOIN {_quote(tname)} {alias} ON {alias}.{_quote(lkp_key)} = ex.entity_key"
             )
 
     # Depth-1 & Depth-2 timed child tables (single-pass conditional aggregation over ALL pre-cutoff history)
+    child_table_counts: dict[str, int] = {}
+    for ch in children:
+        child_table_counts[ch["table"]] = child_table_counts.get(ch["table"], 0) + 1
+
     for idx, child in enumerate(children):
         cname = child["table"]
         link = child["link"]
         time_col = child["time"]
         child_key = child.get("key")
         col_types: dict[str, str] = child["columns"]
-        p = f"{cname}__"
+        p = f"{cname}__{link}__" if child_table_counts.get(cname, 0) > 1 else f"{cname}__"
 
         t_ref = f"c.{_quote(time_col)}"
         k_ref = f"c.{_quote(child_key)}" if child_key else None
@@ -720,8 +834,10 @@ def _execute_dfs_sql(
     out = out.set_index("row_id").reindex(examples_keyed["row_id"]).reset_index()
     for col in out.columns[1:]:
         s = out[col]
-        if is_numeric_dtype(s) and np.isinf(s.astype(float)).any():
-            out[col] = s.replace([np.inf, -np.inf], np.nan)
+        if is_numeric_dtype(s) and not is_bool_dtype(s):
+            arr = s.to_numpy(dtype=np.float64, na_value=np.nan)
+            if np.isinf(arr).any():
+                out[col] = np.where(np.isinf(arr), np.nan, arr)
     return out
 
 
@@ -862,6 +978,385 @@ def clean_dfs_features(
     return features[["row_id", *remaining]].copy(), dropped
 
 
+SUPERVISED_COMPACT_MAX_ROWS = 200_000
+SUPERVISED_COMPACT_CORR_THRESHOLD = 0.995
+
+
+def select_compact_features_supervised(
+    features: pd.DataFrame,
+    train_y: np.ndarray | pd.Series,
+    *,
+    train_count: int,
+    task_kind: str = "binary",
+    max_features: int = V3_COMPACT_MAX_FEATURES,
+    corr_threshold: float = SUPERVISED_COMPACT_CORR_THRESHOLD,
+    max_fit_rows: int = SUPERVISED_COMPACT_MAX_ROWS,
+    seed: int = 0,
+    n_jobs: int = -1,
+) -> tuple[pd.DataFrame, dict[str, str]]:
+    """Strictly train-only supervised compact selector for FM/API budgets (default ``<= 80`` cols).
+
+    1. Drops nested, all-null-in-train, and constant-in-train columns using ``features.iloc[:train_count]``.
+    2. Fits a fast, shallow LightGBM (``n_estimators=150, num_leaves=31, subsample=0.8`` on at most
+       ``max_fit_rows=200k`` training rows, ``random_state=seed``) strictly on the training split.
+    3. Ranks columns by LightGBM ``gain`` importance (breaking ties deterministically by coverage & name),
+       deduplicates near-identical numeric columns (``|corr| > 0.995`` on a training sample), and keeps
+       at most ``max_features`` columns. Never reads validation or test rows/labels.
+    """
+    candidates = [c for c in features.columns if c != "row_id"]
+    if not candidates or train_count <= 0:
+        return features[["row_id"]].copy(), {}
+
+    y_all = np.asarray(train_y, dtype=np.float64)[:train_count]
+    if len(y_all) != train_count:
+        raise ValueError(
+            f"train_y length ({len(y_all)}) must be >= train_count ({train_count})."
+        )
+
+    train = features.iloc[:train_count][candidates]
+    dropped: dict[str, str] = {}
+
+    for col in candidates:
+        values = train[col]
+        if is_nested_column(values):
+            dropped[col] = "nested-unhashable"
+            continue
+        if values.isna().all():
+            dropped[col] = "all-null-in-train"
+        elif values.nunique(dropna=False) <= 1:
+            dropped[col] = "constant-in-train"
+
+    remaining = [c for c in candidates if c not in dropped]
+    if max_features <= 0:
+        for col in remaining:
+            dropped[col] = "supervised-budget>0"
+        return features[["row_id"]].copy(), dropped
+    if not remaining:
+        return features[["row_id"]].copy(), dropped
+
+    valid_mask = np.isfinite(y_all)
+    valid_idx = np.flatnonzero(valid_mask)
+    if len(valid_idx) < 20:
+        return clean_dfs_features(features[["row_id", *remaining]], train_count=train_count, max_features=max_features, seed=seed)
+
+    y_valid = y_all[valid_idx]
+    if task_kind == "binary":
+        y_valid_bin = (y_valid > 0).astype(int)
+        degenerate_y = int(np.unique(y_valid_bin).size) < 2
+    else:
+        degenerate_y = float(np.nanstd(y_valid)) <= 1e-12
+
+    if degenerate_y:
+        return clean_dfs_features(features[["row_id", *remaining]], train_count=train_count, max_features=max_features, seed=seed)
+
+    rng = np.random.default_rng(seed)
+    if len(valid_idx) > max_fit_rows:
+        fit_idx = np.sort(rng.choice(valid_idx, size=max_fit_rows, replace=False))
+    else:
+        fit_idx = valid_idx
+
+    X_fit_dict: dict[str, Any] = {}
+    for col in remaining:
+        s = train[col].iloc[fit_idx]
+        if is_numeric_dtype(s) or is_bool_dtype(s):
+            arr = s.to_numpy(dtype=np.float64, na_value=np.nan, copy=True)
+            arr[~np.isfinite(arr)] = np.nan
+            X_fit_dict[col] = arr.astype(np.float32)
+        else:
+            cats = pd.Index(sorted(s.dropna().astype(str).unique()))
+            X_fit_dict[col] = pd.Categorical(s.astype("string"), categories=cats)
+    X_fit = pd.DataFrame(X_fit_dict)
+    y_fit = (y_all[fit_idx] > 0).astype(int) if task_kind == "binary" else y_all[fit_idx]
+
+    import lightgbm as lgb
+
+    lgb_params: dict[str, Any] = {
+        "n_estimators": 150,
+        "num_leaves": 31,
+        "learning_rate": 0.05,
+        "subsample": 0.8,
+        "subsample_freq": 1,
+        "colsample_bytree": 0.8,
+        "min_child_samples": min(50, max(5, len(fit_idx) // 20)),
+        "random_state": int(seed),
+        "n_jobs": int(n_jobs),
+        "verbose": -1,
+    }
+    if task_kind == "binary":
+        model = lgb.LGBMClassifier(**lgb_params)
+    else:
+        model = lgb.LGBMRegressor(objective="l1", **lgb_params)
+    model.fit(X_fit, y_fit)
+
+    gains = np.asarray(model.booster_.feature_importance(importance_type="gain"), dtype=np.float64)
+    cov_map = {col: float(train[col].iloc[fit_idx].notna().mean()) for col in remaining}
+    ranked = sorted(
+        remaining,
+        key=lambda c: (-float(gains[remaining.index(c)]), -round(cov_map[c], 3), c),
+    )
+
+    # Deduplicate near-identical numeric columns strictly on train sample
+    numeric_ranked = [c for c in ranked if is_numeric_dtype(train[c]) and not is_bool_dtype(train[c])]
+    corr_map: dict[str, int] = {c: i for i, c in enumerate(numeric_ranked)}
+    corr_mat: np.ndarray | None = None
+    if len(numeric_ranked) > 1 and len(fit_idx) >= 10:
+        sample_idx = fit_idx
+        if len(sample_idx) > CORR_SAMPLE:
+            sample_idx = np.sort(rng.choice(sample_idx, size=CORR_SAMPLE, replace=False))
+        num_sample = pd.DataFrame({
+            c: train[c].iloc[sample_idx].to_numpy(dtype=np.float64, na_value=np.nan)
+            for c in numeric_ranked
+        })
+        corr_mat = num_sample.corr(min_periods=10).abs().to_numpy()
+
+    kept: list[str] = []
+    kept_num_idx: list[int] = []
+    for col in ranked:
+        if len(kept) >= max_features:
+            dropped[col] = f"supervised-budget>{max_features}"
+            continue
+        if corr_mat is not None and col in corr_map:
+            j = corr_map[col]
+            twin = next(
+                (
+                    i
+                    for i in kept_num_idx
+                    if np.isfinite(corr_mat[i, j])
+                    and corr_mat[i, j] > corr_threshold
+                    and abs(cov_map[numeric_ranked[i]] - cov_map[col]) <= 0.15
+                ),
+                None,
+            )
+            if twin is not None:
+                dropped[col] = f"correlated>{corr_threshold}:{numeric_ranked[twin]}"
+                continue
+            kept_num_idx.append(j)
+        kept.append(col)
+
+    return features[["row_id", *kept]].copy(), dropped
+
+
+def _build_duckdb_dfs_v1_sql(plan: dict[str, Any]) -> str:
+    """Compile legacy v1 DFS SQL (fixed 7/28/90d windows, pre-filtered 90d scan, mean-only depth-2)."""
+    windows: list[int] = list(plan["windows"])
+    W = windows[-1]
+    entity_key: str = plan["entity_key"]
+    calendar: list[str] = list(plan.get("calendar", ()))
+    children: list[dict[str, Any]] = list(plan.get("children", ()))
+    lookups: list[dict[str, Any]] = list(plan.get("entity_lookups", ()))
+    used_out: set[str] = set(plan.get("caller_columns", ())) | {"row_id", entity_key}
+    include_d2 = bool(plan.get("include_depth2_stats", True))
+
+    ctes = [
+        f"ex AS (SELECT row_id, {_quote(entity_key)} AS entity_key, seed_time FROM examples)",
+        "seeds AS (SELECT DISTINCT seed_time FROM ex)",
+    ]
+    joins: list[str] = []
+    selects: list[str] = []
+
+    def _reg(name: str) -> str | None:
+        if name in used_out or not SAFE_COL_RE.match(name):
+            return None
+        used_out.add(name)
+        return name
+
+    for cal in calendar:
+        if cal == "day_of_week" and _reg("seed__day_of_week"):
+            selects.append('dayofweek(ex.seed_time) AS "seed__day_of_week"')
+        elif cal == "month" and _reg("seed__month"):
+            selects.append('month(ex.seed_time) AS "seed__month"')
+
+    for l_idx, lkp in enumerate(lookups):
+        tname = lkp["table"]
+        cols = [c for c in lkp.get("columns", ()) if _reg(f"{tname}__{c}")]
+        if cols:
+            alias = f"lk{l_idx}"
+            joins.append(
+                f"LEFT JOIN {_quote(tname)} {alias} ON {alias}.{_quote(lkp.get('key') or entity_key)} = ex.entity_key"
+            )
+            for c in cols:
+                selects.append(f"{alias}.{_quote(c)} AS {_quote(f'{tname}__{c}')}")
+
+    for idx, child in enumerate(children):
+        cname = child["table"]
+        link = child["link"]
+        time_col = child["time"]
+        col_types: dict[str, str] = child["columns"]
+        p = f"{cname}__"
+        t_ref = f"c.{_quote(time_col)}"
+
+        agg_cols: list[str] = [
+            f"(epoch_us(max(ex.seed_time)) - epoch_us(max({t_ref}))) / 86400000000.0 AS {_quote(f'{p}days_since_last')}",
+            f"(epoch_us(max(ex.seed_time)) - epoch_us(min({t_ref}))) / 86400000000.0 AS {_quote(f'{p}days_since_first_{W}d')}",
+        ]
+        counted: dict[int, str] = {}
+        for w in windows:
+            cond = f"{t_ref} >= ex.seed_time - INTERVAL {int(w)} DAYS"
+            cnt_name = f"{p}count_{w}d"
+            counted[w] = cnt_name
+            agg_cols.append(f"count(*) FILTER (WHERE {cond}) AS {_quote(cnt_name)}")
+            agg_cols.append(
+                f"count(DISTINCT CAST({t_ref} AS DATE)) FILTER (WHERE {cond}) AS {_quote(f'{p}active_days_{w}d')}"
+            )
+
+        num_cols = sorted(c for c, k in col_types.items() if k == "number")
+        bool_cols = sorted(c for c, k in col_types.items() if k == "boolean")
+        cat_cols = sorted(c for c, k in col_types.items() if k == "category")
+        id_cols = sorted(c for c, k in col_types.items() if k == "id")
+
+        for col in num_cols:
+            c_val = f"TRY_CAST(c.{_quote(col)} AS DOUBLE)"
+            for w in windows:
+                cond = f"{t_ref} >= ex.seed_time - INTERVAL {int(w)} DAYS"
+                agg_cols.append(f"sum({c_val}) FILTER (WHERE {cond}) AS {_quote(f'{p}sum_{col}_{w}d')}")
+                agg_cols.append(f"avg({c_val}) FILTER (WHERE {cond}) AS {_quote(f'{p}mean_{col}_{w}d')}")
+            agg_cols.append(f"min({c_val}) AS {_quote(f'{p}min_{col}_{W}d')}")
+            agg_cols.append(f"max({c_val}) AS {_quote(f'{p}max_{col}_{W}d')}")
+            agg_cols.append(f"stddev_samp({c_val}) AS {_quote(f'{p}std_{col}_{W}d')}")
+        for col in bool_cols:
+            b_val = f"TRY_CAST(c.{_quote(col)} AS DOUBLE)"
+            for w in windows:
+                cond = f"{t_ref} >= ex.seed_time - INTERVAL {int(w)} DAYS"
+                agg_cols.append(f"avg({b_val}) FILTER (WHERE {cond}) AS {_quote(f'{p}share_{col}_{w}d')}")
+        for col in cat_cols + id_cols:
+            agg_cols.append(f"count(DISTINCT c.{_quote(col)}) AS {_quote(f'{p}n_unique_{col}_{W}d')}")
+
+        ctes.append(
+            f"a{idx} AS (\n  SELECT ex.row_id AS row_id, "
+            + ", ".join(agg_cols)
+            + f"\n  FROM ex JOIN {_quote(cname)} c ON c.{_quote(link)} = ex.entity_key"
+            f"\n    AND {t_ref} < ex.seed_time AND {t_ref} >= ex.seed_time - INTERVAL {int(W)} DAYS"
+            f"\n  GROUP BY ex.row_id\n)"
+        )
+        joins.append(f"LEFT JOIN a{idx} ON a{idx}.row_id = ex.row_id")
+
+        for w in windows:
+            for nm in (f"{p}count_{w}d", f"{p}active_days_{w}d"):
+                if _reg(nm):
+                    selects.append(f"coalesce(a{idx}.{_quote(nm)}, 0) AS {_quote(nm)}")
+        for nm in (f"{p}days_since_last", f"{p}days_since_first_{W}d"):
+            if _reg(nm):
+                selects.append(f"a{idx}.{_quote(nm)} AS {_quote(nm)}")
+        for small, large in zip(windows, windows[1:]):
+            nm = f"{p}trend_{small}d_vs_{large}d"
+            if _reg(nm):
+                selects.append(
+                    f"CAST(coalesce(a{idx}.{_quote(counted[small])}, 0) AS DOUBLE) "
+                    f"/ nullif(coalesce(a{idx}.{_quote(counted[large])}, 0) * {small}.0 / {large}.0, 0) AS {_quote(nm)}"
+                )
+        for col in num_cols:
+            for w in windows:
+                sum_nm = f"{p}sum_{col}_{w}d"
+                if _reg(sum_nm):
+                    selects.append(
+                        f"CASE WHEN coalesce(a{idx}.{_quote(counted[w])}, 0) = 0 THEN 0.0 ELSE a{idx}.{_quote(sum_nm)} END AS {_quote(sum_nm)}"
+                    )
+                mean_nm = f"{p}mean_{col}_{w}d"
+                if _reg(mean_nm):
+                    selects.append(f"a{idx}.{_quote(mean_nm)} AS {_quote(mean_nm)}")
+            for agg in ("min", "max", "std"):
+                nm = f"{p}{agg}_{col}_{W}d"
+                if _reg(nm):
+                    selects.append(f"a{idx}.{_quote(nm)} AS {_quote(nm)}")
+        for col in bool_cols:
+            for w in windows:
+                nm = f"{p}share_{col}_{w}d"
+                if _reg(nm):
+                    selects.append(f"a{idx}.{_quote(nm)} AS {_quote(nm)}")
+        for col in cat_cols + id_cols:
+            nu_nm = f"{p}n_unique_{col}_{W}d"
+            if _reg(nu_nm):
+                selects.append(f"coalesce(a{idx}.{_quote(nu_nm)}, 0) AS {_quote(nu_nm)}")
+
+        for p_idx, pinfo in enumerate(child.get("parents", ())):
+            other_link = pinfo["link"]
+            pname = pinfo["table"]
+            pkey = pinfo["key"]
+            ptime = pinfo.get("time")
+            pnums = list(pinfo.get("numbers", ()))
+            q = f"{p}{pname}__"
+            d2_aggs: list[str] = []
+            d2_sels: list[tuple[str, str]] = []
+            d2 = f"d{idx}_{p_idx}"
+            ps_join = ""
+            if include_d2:
+                ps = f"ps{idx}_{p_idx}"
+                ctes.append(
+                    f"{ps} AS (SELECT s.seed_time, c.{_quote(other_link)} AS parent_key, count(*) AS rows_n, "
+                    f"count(DISTINCT c.{_quote(link)}) AS entities_n FROM seeds s JOIN {_quote(cname)} c "
+                    f"ON c.{_quote(time_col)} < s.seed_time AND c.{_quote(time_col)} >= s.seed_time - INTERVAL {int(W)} DAYS "
+                    f"WHERE c.{_quote(other_link)} IS NOT NULL GROUP BY s.seed_time, c.{_quote(other_link)})"
+                )
+                ps_join = f" LEFT JOIN {ps} ON {ps}.seed_time = ex.seed_time AND {ps}.parent_key = c.{_quote(other_link)}"
+                for stat in ("rows", "entities"):
+                    for agg, fn in (("mean", "avg"), ("max", "max")):
+                        nm = f"{q}{agg}_{stat}_{W}d"
+                        if _reg(nm):
+                            d2_aggs.append(f"{fn}(CAST({ps}.{stat}_n AS DOUBLE)) AS {_quote(nm)}")
+                            d2_sels.append((nm, f"{d2}.{_quote(nm)}"))
+            pt_join = ""
+            if pnums:
+                pt_join = f" LEFT JOIN {_quote(pname)} pt ON pt.{_quote(pkey)} = c.{_quote(other_link)}"
+                if ptime:
+                    pt_join += f" AND pt.{_quote(ptime)} < ex.seed_time"
+                for c in pnums:
+                    nm = f"{q}mean_{c}"
+                    if _reg(nm):
+                        d2_aggs.append(f"avg(TRY_CAST(pt.{_quote(c)} AS DOUBLE)) AS {_quote(nm)}")
+                        d2_sels.append((nm, f"{d2}.{_quote(nm)}"))
+            if d2_aggs:
+                ctes.append(
+                    f"{d2} AS (SELECT ex.row_id AS row_id, "
+                    + ", ".join(d2_aggs)
+                    + f" FROM ex JOIN {_quote(cname)} c ON c.{_quote(link)} = ex.entity_key"
+                    f" AND {t_ref} < ex.seed_time AND {t_ref} >= ex.seed_time - INTERVAL {int(W)} DAYS"
+                    f"{ps_join}{pt_join} GROUP BY ex.row_id)"
+                )
+                joins.append(f"LEFT JOIN {d2} ON {d2}.row_id = ex.row_id")
+                for alias_name, outer_expr in d2_sels:
+                    selects.append(f"{outer_expr} AS {_quote(alias_name)}")
+
+    return (
+        "WITH\n"
+        + ",\n".join(ctes)
+        + "\nSELECT\n  "
+        + ",\n  ".join(["ex.row_id AS row_id", *selects])
+        + "\nFROM ex\n"
+        + "\n".join(joins)
+    )
+
+
+def _execute_dfs_v1_sql(
+    snap: Snapshot,
+    examples_keyed: pd.DataFrame,
+    plan: dict[str, Any],
+    *,
+    threads: int | None = None,
+) -> pd.DataFrame:
+    sql = _build_duckdb_dfs_v1_sql(plan)
+    n_threads = threads if threads is not None else min(max(1, os.cpu_count() or 4), 16)
+    con = duckdb.connect(config={"enable_external_access": False, "threads": int(n_threads)})
+    try:
+        refs = []
+        for name in snap.spec.feature_tables():
+            safe_df = sanitize_frame_for_duckdb(snap.frames[name])
+            refs.append(safe_df)
+            con.register(name, safe_df)
+        con.register("examples", examples_keyed)
+        con.execute("SET lock_configuration = true")
+        out = con.execute(sql).df()
+    finally:
+        con.close()
+    out = out.set_index("row_id").reindex(examples_keyed["row_id"]).reset_index()
+    for col in out.columns[1:]:
+        s = out[col]
+        if is_numeric_dtype(s) and not is_bool_dtype(s):
+            arr = s.to_numpy(dtype=np.float64, na_value=np.nan)
+            if np.isinf(arr).any():
+                out[col] = np.where(np.isinf(arr), np.nan, arr)
+    return out
+
+
 def build_dfs_features(
     examples: pd.DataFrame,
     tables: dict[str, pd.DataFrame],
@@ -874,11 +1369,67 @@ def build_dfs_features(
     max_features: int | None = None,
     windows: tuple[int, ...] | list[int] | None = None,
     threads: int | None = None,
+    preset: str = "v3",
+    compact: bool = False,
+    compact_max_features: int = V3_COMPACT_MAX_FEATURES,
+    train_y: np.ndarray | pd.Series | None = None,
+    task_kind: str = "binary",
+    entity_table: str | None = None,
+    primary_keys: dict[str, str | None] | None = None,
+    foreign_keys: dict[str, dict[str, str]] | None = None,
+    memory_limit: str | None = None,
+    temp_directory: str | os.PathLike[str] | None = None,
+    float32_output: bool | None = None,
 ) -> DfsBuildResult:
-    """Fit a point-in-time hardened DuckDB DFS plan on training rows and compute features for ``examples``."""
+    """Fit a point-in-time DuckDB DFS plan on training rows and compute features for ``examples``.
+
+    Supported presets:
+    - ``preset="v3"`` (default in ``v0.1.0``): schema-driven DuckDB DFS v3+ engine (multi-scale
+      exponential decay, k-th recency & inter-event gaps, temporal entropy, macro/within-cutoff
+      ranks, 2-hop bipartite ASOF message passing, peer/cohort context, calendar-drift guard,
+      compact budgeting, and ``float32`` output).
+    - ``preset="v2"`` (legacy ``v0.0.1``): hardened single-pass DuckDB DFS baseline (also exposed
+      via :func:`toqan_ds.legacy.legacy_dfs`).
+    - ``preset="v1"`` (legacy): original fixed-window baseline (``7/28/90d``, 90d pre-filter).
+    """
+    preset_norm = str(preset).strip().lower()
+    if preset_norm not in ("v1", "v2", "v3"):
+        raise ValueError(f"Unsupported DFS preset {preset!r}; expected one of 'v1', 'v2', 'v3'.")
+
+    if preset_norm == "v3":
+        return build_dfs_v3_features(
+            examples,
+            tables,
+            cutoff_column=cutoff_column,
+            time_columns=time_columns,
+            key_columns=key_columns,
+            train_count=train_count,
+            caller_columns=caller_columns,
+            max_features=max_features,
+            compact=compact,
+            compact_max_features=compact_max_features,
+            train_y=train_y,
+            task_kind=task_kind,
+            entity_table=entity_table,
+            primary_keys=primary_keys,
+            foreign_keys=foreign_keys,
+            windows=windows,
+            threads=threads,
+            memory_limit=memory_limit,
+            temp_directory=temp_directory,
+            float32_output=True if float32_output is None else bool(float32_output),
+            entity_key_fn=_entity_key,
+            profile_fn=_profile_table_columns,
+            find_children_fn=_find_child_tables,
+            find_lookups_fn=_find_entity_lookup_tables,
+            supervised_selector_fn=select_compact_features_supervised,
+            result_cls=DfsBuildResult,
+        )
+
+    plan_ver = "toqan-dfs-v1" if preset_norm == "v1" else "toqan-dfs-v2"
     empty = DfsBuildResult(
         features=examples[["row_id"]].copy(),
-        plan={"version": "toqan-dfs-v2", "kept_columns": [], "entity_key": None, "children": [], "entity_lookups": []},
+        plan={"version": plan_ver, "kept_columns": [], "entity_key": None, "children": [], "entity_lookups": []},
         dropped={},
         spec=[],
     )
@@ -890,12 +1441,21 @@ def build_dfs_features(
     if entity_key is None or entity_key not in examples.columns:
         return empty
 
-    snap = Snapshot(infer_snapshot_spec(tables, dict(time_columns), key_columns=keys), dict(tables))
+    snap = Snapshot(
+        infer_snapshot_spec(
+            tables,
+            dict(time_columns),
+            key_columns=keys,
+            primary_keys=primary_keys,
+            foreign_keys=foreign_keys,
+        ),
+        dict(tables),
+    )
     ex_keyed = pd.DataFrame({
         "row_id": examples["row_id"].to_numpy(),
         entity_key: examples[entity_key].to_numpy(),
         "seed_time": (
-            pd.to_datetime(examples[cutoff_column])
+            _to_naive_timestamps(examples[cutoff_column])
             if cutoff_column and cutoff_column in examples.columns
             else pd.Timestamp(FIXED_CUTOFF)
         ),
@@ -905,12 +1465,19 @@ def build_dfs_features(
     last_train_cutoff = train_cutoffs[-1] if train_cutoffs else None
     all_cutoffs = sorted(pd.Timestamp(c) for c in ex_keyed["seed_time"].dropna().unique())
 
-    children_raw = _find_child_tables(snap, entity_key)
-    lookups_raw = _find_entity_lookup_tables(snap, entity_key)
+    children_raw = _find_child_tables(snap, entity_key, entity_table=entity_table)
+    lookups_raw = _find_entity_lookup_tables(snap, entity_key, entity_table=entity_table)
     if not children_raw and not lookups_raw:
         return empty
 
-    chosen_windows = _select_adaptive_windows(snap, children_raw, last_train_cutoff, override_windows=windows)
+    if preset_norm == "v1":
+        chosen_windows = (
+            sorted({int(w) for w in windows if int(w) > 0})
+            if windows is not None
+            else list(BASE_WINDOWS_DAYS)
+        )
+    else:
+        chosen_windows = _select_adaptive_windows(snap, children_raw, last_train_cutoff, override_windows=windows)
 
     if cutoff_column and all_cutoffs and not all(c.day == 1 for c in all_cutoffs):
         calendar = ["day_of_week", "month"]
@@ -922,9 +1489,12 @@ def build_dfs_features(
         tspec = snap.spec.tables[lname]
         reserved = {c for c in (tspec.key, tspec.time, *tspec.links) if c}
         col_types = _profile_table_columns(snap.frames[lname], reserved=reserved, time_col=None, cutoff=None)
+        if preset_norm == "v1":
+            col_types = {c: k for c, k in col_types.items() if k != "list"}
         if col_types:
             entity_lookups_plan.append({
                 "table": lname,
+                "key": tspec.key or entity_key,
                 "columns": sorted(col_types),
                 "column_types": dict(sorted(col_types.items())),
             })
@@ -964,7 +1534,7 @@ def build_dfs_features(
                 "key": pspec.key,
                 "time": pspec.time,
                 "numbers": p_nums,
-                "categories": p_cats,
+                "categories": [] if preset_norm == "v1" else p_cats,
             })
 
         children_plan.append({
@@ -977,9 +1547,12 @@ def build_dfs_features(
         })
 
     plan: dict[str, Any] = {
-        "version": "toqan-dfs-v2",
+        "version": plan_ver,
         "windows": chosen_windows,
         "entity_key": entity_key,
+        "entity_table": entity_table,
+        "primary_keys": dict(primary_keys) if primary_keys is not None else None,
+        "foreign_keys": {k: dict(v) for k, v in foreign_keys.items()} if foreign_keys is not None else None,
         "cutoff_column": cutoff_column,
         "time_columns": dict(time_columns),
         "key_columns": list(keys),
@@ -987,16 +1560,33 @@ def build_dfs_features(
         "calendar": calendar,
         "entity_lookups": entity_lookups_plan,
         "children": children_plan,
-        "include_depth2_stats": len(all_cutoffs) > 0,
+        "include_depth2_stats": (0 < len(all_cutoffs) <= 64) if preset_norm == "v1" else (len(all_cutoffs) > 0),
         "kept_columns": [],
     }
 
-    raw = _execute_dfs_sql(snap, ex_keyed, plan, threads=threads)
-    cleaned, dropped = clean_dfs_features(
-        raw,
-        train_count=train_count,
-        max_features=max_features,
-    )
+    if preset_norm == "v1":
+        raw = _execute_dfs_v1_sql(snap, ex_keyed, plan, threads=threads)
+    else:
+        raw = _execute_dfs_sql(snap, ex_keyed, plan, threads=threads)
+    effective_cap = compact_max_features if compact else max_features
+    if compact and max_features is not None:
+        effective_cap = min(max_features, compact_max_features)
+
+    if compact and train_y is not None and effective_cap is not None:
+        cleaned, dropped = select_compact_features_supervised(
+            raw,
+            train_y,
+            train_count=train_count,
+            task_kind=task_kind,
+            max_features=effective_cap,
+            n_jobs=threads if threads is not None else -1,
+        )
+    else:
+        cleaned, dropped = clean_dfs_features(
+            raw,
+            train_count=train_count,
+            max_features=effective_cap,
+        )
     kept = list(cleaned.columns[1:])
     plan["kept_columns"] = kept
     spec = [
@@ -1013,8 +1603,21 @@ def apply_dfs_plan(
     *,
     dropped_columns: list[str] | tuple[str, ...] = (),
     threads: int | None = None,
+    memory_limit: str | None = None,
+    temp_directory: str | os.PathLike[str] | None = None,
 ) -> pd.DataFrame:
-    """Re-execute a previously fitted DFS plan on new examples (leak-free replay)."""
+    """Re-execute a previously fitted DFS plan (v1, v2, or v3) on new examples (leak-free replay)."""
+    if plan.get("version") == "toqan-dfs-v3":
+        return apply_dfs_v3_plan(
+            plan,
+            examples,
+            tables,
+            dropped_columns=dropped_columns,
+            threads=threads,
+            memory_limit=memory_limit,
+            temp_directory=temp_directory,
+        )
+
     kept = [c for c in (plan.get("kept_columns") or []) if c not in set(dropped_columns)]
     if not kept or not plan.get("entity_key") or len(examples) == 0:
         return examples[["row_id"]].copy()
@@ -1023,17 +1626,29 @@ def apply_dfs_plan(
     cutoff_column = plan.get("cutoff_column")
     time_columns = plan.get("time_columns") or {}
     keys = plan.get("key_columns") or []
-    snap = Snapshot(infer_snapshot_spec(tables, dict(time_columns), key_columns=keys), dict(tables))
+    snap = Snapshot(
+        infer_snapshot_spec(
+            tables,
+            dict(time_columns),
+            key_columns=keys,
+            primary_keys=plan.get("primary_keys"),
+            foreign_keys=plan.get("foreign_keys"),
+        ),
+        dict(tables),
+    )
     ex_keyed = pd.DataFrame({
         "row_id": examples["row_id"].to_numpy(),
         entity_key: examples[entity_key].to_numpy(),
         "seed_time": (
-            pd.to_datetime(examples[cutoff_column])
+            _to_naive_timestamps(examples[cutoff_column])
             if cutoff_column and cutoff_column in examples.columns
             else pd.Timestamp(FIXED_CUTOFF)
         ),
     })
-    raw = _execute_dfs_sql(snap, ex_keyed, plan, threads=threads)
+    if plan.get("version") == "toqan-dfs-v1":
+        raw = _execute_dfs_v1_sql(snap, ex_keyed, plan, threads=threads)
+    else:
+        raw = _execute_dfs_sql(snap, ex_keyed, plan, threads=threads)
     data = {"row_id": raw["row_id"].to_numpy()}
     for col in kept:
         data[col] = raw[col].to_numpy() if col in raw.columns else np.nan

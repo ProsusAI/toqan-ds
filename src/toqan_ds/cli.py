@@ -55,6 +55,8 @@ def cmd_dfs(args: argparse.Namespace) -> int:
         key_columns=args.key_column,
         train_count=args.train_count or len(examples),
         max_features=args.max_features,
+        preset=args.preset,
+        compact=args.compact,
     )
 
     if args.verify and args.cutoff_column and time_columns and res.plan.get("kept_columns"):
@@ -107,6 +109,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_dfs.add_argument("--cutoff-column", default=None, help="Cutoff timestamp column in examples.")
     p_dfs.add_argument("--train-count", type=int, default=None, help="Leading training rows used for cleanup.")
     p_dfs.add_argument("--max-features", type=int, default=None, help="Optional feature budget cap.")
+    p_dfs.add_argument(
+        "--preset",
+        choices=["v1", "v2", "v3"],
+        default="v3",
+        help="DFS engine preset ('v3' default; 'v2' legacy v0.0.1; 'v1' legacy fixed-window).",
+    )
+    p_dfs.add_argument("--compact", action="store_true", help="Enable API-safe compact feature budget (<= 80).")
     p_dfs.add_argument("--verify", action="store_true", help="Run future-event leakage canary before writing.")
     p_dfs.add_argument("--output", required=True, help="Output feature CSV/Parquet path.")
     p_dfs.set_defaults(func=cmd_dfs)

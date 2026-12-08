@@ -1,0 +1,241 @@
+# Copyright (c) 2026 MIH AI B.V. Licensed under the Apache License, Version 2.0.
+# SPDX-License-Identifier: Apache-2.0
+# License text: http://www.apache.org/licenses/LICENSE-2.0
+"""Regression tests for the v0.1.0 review fixes (leakage guards, pinning, robustness)."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from toqan_ds import dfs_v3
+from toqan_ds.dfs import build_dfs_features
+from toqan_ds.fm_preprocess import RobustFMPreprocessor
+from toqan_ds.legacy.event_sequence import (
+    DEFAULT_PRIVACY,
+    EventSequenceConfig,
+    _redact_once,
+    build_event_sequences,
+    redact,
+)
+from toqan_ds.outcome_history import outcome_history_cache_key
+from toqan_ds.text_features import build_text_features
+
+
+def _build(fx, ex, **kw):
+    return build_dfs_features(
+        ex,
+        fx["tables"],
+        cutoff_column="cutoff",
+        time_columns=fx["time_columns"],
+        key_columns=fx["key_columns"],
+        train_count=len(ex) // 2,
+        **kw,
+    )
+
+
+def _examples(fx):
+    ex = fx["examples"].drop(columns=["churn", "future_spend"]).copy()
+    ex.insert(0, "row_id", np.arange(len(ex)))
+    return ex
+
+
+def test_dfs_v3_rejects_duplicate_row_ids(ecommerce_fixture):
+    ex = _examples(ecommerce_fixture)
+    ex["row_id"] = ex["row_id"] % 10  # same id across cutoffs would merge rows in SQL GROUP BY
+    with pytest.raises(ValueError, match="unique example row_id"):
+        _build(ecommerce_fixture, ex, preset="v3")
+
+
+def test_dfs_v3_lookup_dates_at_or_after_cutoff_are_null(ecommerce_fixture):
+    fx = dict(ecommerce_fixture)
+    tables = dict(fx["tables"])
+    cust = tables["customers"].copy()
+    cust["last_seen"] = pd.Timestamp("2030-01-01")  # exported later than every cutoff
+    cust.loc[cust.index[::2], "last_seen"] = pd.Timestamp("2022-06-01")
+    tables["customers"] = cust
+    fx["tables"] = tables
+    feats = _build(fx, _examples(fx), preset="v3").features
+    age_cols = [c for c in feats.columns if "age_days_last_seen" in c]
+    for c in age_cols:
+        vals = feats[c].to_numpy(dtype=float)
+        assert np.all(np.isnan(vals) | (vals > 0)), c
+
+
+def test_default_memory_limit_never_exceeds_small_cgroup(tmp_path, monkeypatch):
+    gib = 1024**3
+    monkeypatch.setattr(os, "sysconf", lambda n: {"SC_PHYS_PAGES": (64 * gib) // 4096, "SC_PAGE_SIZE": 4096}[n])
+    v2 = tmp_path / "memory.max"
+    v2.write_text(f"{512 * 1024 * 1024}\n", encoding="utf-8")
+    limit = dfs_v3._default_memory_limit(cgroup_v2_path=v2, cgroup_v1_path=tmp_path / "missing")
+    assert int(limit.removesuffix("MiB")) < 512
+
+
+def test_v1_preset_lookup_uses_lookup_primary_key(ecommerce_fixture):
+    fx = dict(ecommerce_fixture)
+    tables = dict(fx["tables"])
+    tables["customers"] = tables["customers"].rename(columns={"customer_id": "id"})
+    fx["tables"] = tables
+    res = _build(fx, _examples(fx), preset="v1", entity_table="customers", primary_keys={"customers": "id"})
+    assert any(c.startswith("customers__") for c in res.features.columns)
+
+
+def test_fm_preprocessor_unseen_categories_and_float32_overflow():
+    tr = pd.DataFrame({"cat": ["a", "b", "a"] * 10, "num": [np.nan] * 30})
+    te = pd.DataFrame({"cat": ["a", "zzz"], "num": [1e300, -1e300]})
+    pre = RobustFMPreprocessor().fit(tr)
+    out = pre.transform(te)
+    assert out["cat"].iloc[0] == pre.transform(tr)["cat"].iloc[0]
+    assert np.isnan(out["cat"].iloc[1])
+    assert np.isfinite(out["num"].to_numpy()).all()
+
+
+def test_outcome_history_cache_key_includes_time_columns_and_keys():
+    base = {"entity_table": "users", "entity_col": "user_id", "target_col": "y", "horizon_ns": 1}
+    k0 = outcome_history_cache_key(base)
+    assert k0 != outcome_history_cache_key({**base, "time_columns": {"orders": "t2"}})
+    assert k0 != outcome_history_cache_key({**base, "primary_keys": {"users": "uid"}})
+
+
+def test_text_cap_keeps_eval_only_texts():
+    n_ent = 40
+    events = pd.DataFrame({
+        "ev_id": np.arange(400),
+        "ent_id": np.repeat(np.arange(1, n_ent + 1), 10),
+        "ev_time": pd.Timestamp("2024-01-01") + pd.to_timedelta(np.tile(np.arange(10), n_ent), unit="D"),
+        "review": [f"unique customer review number {i} about delivery speed and packaging" for i in range(400)],
+    })
+    # train rows: entities 1-20, eval rows: entities 21-40 (their texts appear only in eval rows)
+    ex = pd.DataFrame({"row_id": np.arange(n_ent), "ent_id": np.arange(1, n_ent + 1), "cutoff": pd.Timestamp("2024-02-01")})
+    res = build_text_features(
+        ex,
+        {"events": events},
+        cutoff_column="cutoff",
+        time_columns={"events": "ev_time"},
+        key_columns=["ent_id"],
+        train_count=20,
+        backend="tfidf",
+        max_unique_texts=300,
+    )
+    has = [c for c in res.features.columns if c.endswith("has_text")]
+    assert has, res.features.columns
+    assert res.features[has[0]].iloc[20:].mean() > 0.5
+
+
+def test_event_sequence_carry_columns_respect_cutoff():
+    users = pd.DataFrame({
+        "user_id": [1, 1],
+        # future version listed first: keep="first" without a cutoff filter would carry it
+        "updated_at": pd.to_datetime(["2024-06-01", "2024-01-01"]),
+        "tier": ["gold_tier_future", "bronze_tier_past"],
+    })
+    orders = pd.DataFrame({"order_id": [1], "user_id": [1], "t": pd.to_datetime(["2024-01-10"]), "amount": [5.0]})
+    ex = pd.DataFrame({"row_id": [0], "user_id": [1], "cutoff": pd.to_datetime(["2024-03-01"])})
+    res = build_event_sequences(
+        ex,
+        {"users": users, "orders": orders},
+        cutoff_column="cutoff",
+        time_columns={"users": "updated_at", "orders": "t"},
+        key_columns=["user_id"],
+        entity_table="users",
+        primary_keys={"users": "user_id"},
+        config=EventSequenceConfig(carry_columns=("tier",)),
+    )
+    text = " ".join(map(str, res.frame.iloc[0].tolist()))
+    assert "gold_tier_future" not in text
+    assert "bronze_tier_past" in text
+
+
+def test_redact_uuid_and_ipv4_but_not_versions():
+    assert redact("id 3f2a9c1e-4b5d-4c3a-9e1f-0123456789ab") == "id [id]"
+    assert redact("from 10.0.0.1") == "from [ip]"
+    assert redact("v 1.2.3 costs 12.50") == "v 1.2.3 costs 12.50"
+
+
+def test_redact_url_containing_ipv4_and_uuid():
+    raw = "visit https://10.0.0.1/api/3f2a9c1e-4b5d-4c3a-9e1f-0123456789ab now"
+    assert _redact_once(raw, DEFAULT_PRIVACY) == "visit [url] now"
+    assert redact(raw) == "visit [url] now"
+
+
+def test_text_cap_train_invariant_to_eval_and_keeps_eval_texts():
+    n_train, n_eval = 20, 20
+    n_ent = n_train + n_eval
+    # Train entities (1..20) have 200 distinct reviews; eval entities (21..40) have 200 distinct reviews
+    # plus extra repeated copies of a few train reviews to stress-test global frequency skew.
+    train_reviews = [
+        f"train customer review {i:03d} about delivery speed and packaging quality" for i in range(200)
+    ]
+    eval_reviews = [
+        f"eval customer review {i:03d} about order freshness and courier punctuality" for i in range(200)
+    ]
+    ev_rows = []
+    ev_id = 0
+    for idx in range(200):
+        ent = 1 + (idx // 10)
+        ev_rows.append((ev_id, ent, pd.Timestamp("2024-01-01") + pd.Timedelta(days=idx % 10), train_reviews[idx]))
+        ev_id += 1
+    for idx in range(200):
+        ent = n_train + 1 + (idx // 10)
+        ev_rows.append((ev_id, ent, pd.Timestamp("2024-01-01") + pd.Timedelta(days=idx % 10), eval_reviews[idx]))
+        ev_id += 1
+    # Skew global counts using eval rows referencing tail train reviews
+    for rep in range(5):
+        for tail_i in range(180, 200):
+            ent = n_train + 1 + (tail_i % n_eval)
+            ev_rows.append(
+                (ev_id, ent, pd.Timestamp("2024-01-12") + pd.Timedelta(days=rep), train_reviews[tail_i])
+            )
+            ev_id += 1
+
+    events = pd.DataFrame(ev_rows, columns=["ev_id", "ent_id", "ev_time", "review"])
+    ex_joint = pd.DataFrame({
+        "row_id": np.arange(n_ent),
+        "ent_id": np.arange(1, n_ent + 1),
+        "cutoff": pd.Timestamp("2024-02-01"),
+    })
+    ex_train = ex_joint.iloc[:n_train].copy()
+
+    def _hash_embed(texts: list[str]) -> np.ndarray:
+        out = np.zeros((len(texts), 12), dtype=np.float32)
+        for i, txt in enumerate(texts):
+            digest = hashlib.sha256(txt.encode("utf-8")).digest()
+            vals = np.frombuffer(digest[:24], dtype=np.uint16).astype(np.float32)
+            out[i] = (vals - 32768.0) / 1000.0
+        return out
+
+    # Test both regimes: cap < len(train_uniq) (120) and len(train_uniq) <= cap < len(all_uniq) (300)
+    for cap in (120, 300):
+        for kw in ({"backend": "tfidf"}, {"backend": "encode_fn", "encode_fn": _hash_embed}):
+            res_tr = build_text_features(
+                ex_train,
+                {"events": events},
+                cutoff_column="cutoff",
+                time_columns={"events": "ev_time"},
+                key_columns=["ent_id"],
+                train_count=n_train,
+                max_unique_texts=cap,
+                **kw,
+            )
+            res_joint = build_text_features(
+                ex_joint,
+                {"events": events},
+                cutoff_column="cutoff",
+                time_columns={"events": "ev_time"},
+                key_columns=["ent_id"],
+                train_count=n_train,
+                max_unique_texts=cap,
+                **kw,
+            )
+            assert list(res_joint.features.columns) == list(res_tr.features.columns)
+            for col in res_tr.features.columns:
+                a = res_tr.features[col].to_numpy()
+                b = res_joint.features[col].iloc[:n_train].to_numpy()
+                assert np.array_equal(a, b, equal_nan=True), f"train row mutated on {col} (cap={cap}, {kw['backend']})"
+            has_col = next(c for c in res_joint.features.columns if c.endswith("has_text"))
+            assert res_joint.features[has_col].iloc[n_train:].mean() > 0.5
+

@@ -73,6 +73,7 @@ def test_adaptive_windows_lifetime_cadence_velocity_and_depth2(ecommerce_fixture
         time_columns=ecommerce_fixture["time_columns"],
         key_columns=ecommerce_fixture["key_columns"],
         train_count=train_count,
+        preset="v2",
     )
     cols = set(res.features.columns)
 
@@ -179,6 +180,7 @@ def test_more_than_64_cutoffs_keeps_depth2_stats_via_chunking():
         time_columns={"orders": "order_time"},
         key_columns=["customer_id"],
         train_count=70,
+        preset="v2",
     )
     assert res.plan["include_depth2_stats"] is True
     # Depth-2 popularity stats are computed even with >64 cutoffs (either rows or entities survives corr dedup)
@@ -202,6 +204,7 @@ def test_priority_tiered_max_features_pruning(ecommerce_fixture):
         key_columns=ecommerce_fixture["key_columns"],
         train_count=len(ex),
         max_features=12,
+        preset="v2",
     )
     kept = list(res.features.columns[1:])
     assert len(kept) == 12

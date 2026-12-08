@@ -45,6 +45,7 @@ Format: name and version(s) | licence | source
 - joblib 1.6.0 | BSD-3-Clause | https://joblib.readthedocs.io
 - jsonschema 4.26.0 | MIT | https://github.com/python-jsonschema/jsonschema
 - jsonschema-specifications 2025.9.1 | MIT | https://github.com/python-jsonschema/jsonschema-specifications
+- kernels >=0.10 | Apache-2.0 | https://github.com/huggingface/kernels
 - lightgbm 4.7.0 | MIT | https://github.com/lightgbm-org/LightGBM
 - litellm 1.112.0 | MIT | https://litellm.ai
 - MarkupSafe 3.0.3 / 3.0.4 | BSD-3-Clause | https://github.com/pallets/markupsafe/
@@ -56,6 +57,7 @@ Format: name and version(s) | licence | source
 - openai 3.62.2 | Apache-2.0 | https://github.com/openai/openai-python
 - packaging 24.1 / 26.4 | Apache-2.0 OR BSD-2-Clause | https://github.com/pypa/packaging
 - pandas 3.1.2 | BSD-3-Clause | https://pandas.pydata.org
+- pillow 12.1.1 | MIT-CMU | https://python-pillow.github.io
 - pluggy 1.7.0 | MIT | https://github.com/pytest-dev/pluggy
 - propcache 0.5.4 | Apache-2.0 | https://github.com/aio-libs/propcache
 - psutil 7.2.2 | BSD-3-Clause | https://github.com/giampaolo/psutil
@@ -77,6 +79,7 @@ Format: name and version(s) | licence | source
 - safetensors 0.8.0 | Apache-2.0 | https://github.com/huggingface/safetensors
 - scikit-learn 1.9.1 | BSD-3-Clause | https://scikit-learn.org
 - scipy 1.17.1 / 1.18.1 | BSD-3-Clause (the PyPI wheel also bundles libgfortran, GPL-3.0-or-later with GCC Runtime Library Exception 3.1, and libquadmath, LGPL-2.1-or-later; see README) | https://scipy.org/
+- sentence-transformers >=3.0 | Apache-2.0 | https://github.com/UKPLab/sentence-transformers
 - setuptools 78.1.0 | MIT | https://github.com/pypa/setuptools
 - six 1.17.0 | MIT | https://github.com/benjaminp/six
 - sniffio 1.3.1 | MIT OR Apache-2.0 | https://github.com/python-trio/sniffio
@@ -86,6 +89,7 @@ Format: name and version(s) | licence | source
 - tokenizers 0.23.3 | Apache-2.0 | https://github.com/huggingface/tokenizers
 - torch 2.15.0 | Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND ISC AND MIT AND Zlib | https://pytorch.org
 - tqdm 4.66.5 / 4.70.1 | MPL-2.0 AND MIT | https://tqdm.github.io
+- transformers >=4.41 | Apache-2.0 | https://github.com/huggingface/transformers
 - truststore 0.10.5 | MIT | https://github.com/sethmlarson/truststore
 - typing-inspection 0.4.5 | MIT | https://github.com/pydantic/typing-inspection
 - typing_extensions 4.16.0 | PSF-2.0 | https://github.com/python/typing_extensions
@@ -99,3 +103,5 @@ Format: name and version(s) | licence | source
 - The scipy wheel obtained from PyPI contains the runtime libraries libgfortran and libquadmath, which are licensed separately (see the licence column above). They are loaded dynamically and are not distributed by toqan-ds.
 - GPU installs of PyTorch pull NVIDIA CUDA libraries, which are licensed by NVIDIA under its own terms, not by MIH AI B.V.
 - SymPy's LICENSE file includes additional notices for code from other projects (Diofant, multipledispatch, PyDy, latex2sympy). Retain SymPy's full LICENSE file if you redistribute it.
+- Optional text embeddings (`toqan-ds[text]`) default to `BAAI/bge-small-en-v1.5` (MIT License, pinned revision `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`), downloaded at runtime from Hugging Face Hub only when explicitly invoked; no model weights are bundled or distributed with toqan-ds.
+- Optional multilingual presets download at runtime only when selected: `multilingual` = `intfloat/multilingual-e5-small` (MIT License, pinned revision `614241f622f53c4eeff9890bdc4f31cfecc418b3`), `multilingual-fast` = `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (Apache-2.0, pinned revision `e8f8c211226b894fcb81acc59f3b34ba3efd5f42`). No weights are bundled.

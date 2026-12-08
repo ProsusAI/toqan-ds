@@ -15,6 +15,7 @@ Works in two modes:
 from __future__ import annotations
 
 import inspect
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -61,8 +62,11 @@ class DataScientist:
         max_turns: int = 12,
         max_wall_seconds: float = 300.0,
         verify_leakage: bool = True,
+        dfs_preset: str = "v3",
         dfs_windows: tuple[int, ...] | list[int] | None = None,
         threads: int | None = None,
+        memory_limit: str | None = None,
+        temp_directory: str | os.PathLike[str] | None = None,
         seed: int = 42,
     ):
         self.task_kind = task_kind
@@ -77,8 +81,11 @@ class DataScientist:
         self.max_turns = max_turns
         self.max_wall_seconds = max_wall_seconds
         self.verify_leakage = verify_leakage
+        self.dfs_preset = dfs_preset
         self.dfs_windows = dfs_windows
         self.threads = threads
+        self.memory_limit = memory_limit
+        self.temp_directory = temp_directory
         self.seed = int(seed)
 
         if predictor is None:
@@ -170,6 +177,9 @@ class DataScientist:
             max_features=self.max_dfs_features,
             windows=self.dfs_windows,
             threads=self.threads,
+            memory_limit=self.memory_limit,
+            temp_directory=self.temp_directory,
+            preset=self.dfs_preset,
         )
 
         # Optional leakage canary on DFS plan replay
@@ -179,7 +189,14 @@ class DataScientist:
             plan = self.dfs_result_.plan
 
             def _dfs_replay(sub_ex: pd.DataFrame, tbls: dict[str, pd.DataFrame]) -> pd.DataFrame:
-                return apply_dfs_plan(plan, sub_ex, tbls, threads=self.threads)
+                return apply_dfs_plan(
+                    plan,
+                    sub_ex,
+                    tbls,
+                    threads=self.threads,
+                    memory_limit=self.memory_limit,
+                    temp_directory=self.temp_directory,
+                )
 
             leakage_res = verify_no_future_leakage(
                 _dfs_replay,
@@ -279,6 +296,8 @@ class DataScientist:
             clean_tables,
             dropped_columns=dropped,
             threads=self.threads,
+            memory_limit=self.memory_limit,
+            temp_directory=self.temp_directory,
         )
         dfs_cols = [c for c in dfs_out.columns if c != "row_id"]
         if dfs_cols:

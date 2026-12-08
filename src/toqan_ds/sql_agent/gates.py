@@ -43,6 +43,22 @@ def _head(snap: Snapshot, table: str, n: int, link: str | None = None, keys: lis
     return frame.head(int(n)).copy()
 
 
+def _safe_set_extreme(df: pd.DataFrame, col: str, extreme_value: float) -> None:
+    """Assign ``extreme_value`` safely even if ``col`` has a narrow integer dtype (int8/int16/uint8)."""
+    s = df[col]
+    if pd.api.types.is_bool_dtype(s):
+        return
+    if pd.api.types.is_integer_dtype(s) and not isinstance(s.dtype, pd.CategoricalDtype):
+        try:
+            info = np.iinfo(s.dtype.numpy_dtype if hasattr(s.dtype, "numpy_dtype") else s.dtype)
+            val = int(min(info.max, max(info.min, int(extreme_value))))
+            df[col] = val
+            return
+        except (TypeError, ValueError):
+            pass
+    df[col] = float(extreme_value)
+
+
 def plant_future_rows(
     snap: Snapshot,
     spec: TaskSpec,
@@ -58,20 +74,26 @@ def plant_future_rows(
         if t.static:
             continue
         frame = snap.frames[name]
-        link = spec.entity_key if spec.entity_key in frame.columns else None
+        link = next((c for c, tgt in t.links.items() if tgt == spec.entity and c in frame.columns), None)
+        if link is None and spec.entity_key in frame.columns:
+            link = spec.entity_key
         base = _head(snap, name, per_table, link, entity_keys) if link else _head(snap, name, per_table)
         if base.empty:
             base = _head(snap, name, per_table)
         if base.empty:
             continue
         protected = {t.time, *(c for c in (t.key, link, *t.links) if c)}
+        t_tz = frame[t.time].dtype.tz if isinstance(frame[t.time].dtype, pd.DatetimeTZDtype) else None
         rows = []
         for offset in FUTURE_OFFSETS:
             copy = base.copy()
-            copy[t.time] = cutoff + offset
+            ts_val = cutoff + offset
+            if t_tz is not None and ts_val.tzinfo is None:
+                ts_val = ts_val.tz_localize(t_tz)
+            copy[t.time] = ts_val
             for col in copy.select_dtypes("number").columns:
                 if col not in protected:
-                    copy[col] = extreme_value
+                    _safe_set_extreme(copy, col, extreme_value)
             rows.append(copy)
         future = pd.concat(rows, ignore_index=True)
         snap.frames[name] = pd.concat([frame, future], ignore_index=True)
@@ -81,14 +103,48 @@ def plant_future_rows(
             p = snap.spec.tables[parent]
             if p.static or p.key is None or snap.frames[parent].empty:
                 continue
-            new_parent = snap.frames[parent].head(1).copy()
-            pkey = new_parent[p.key]
-            new_parent[p.key] = (pkey.max() + 1) if pd.api.types.is_numeric_dtype(pkey) else f"__late_{parent}_0"
-            new_parent[p.time] = cutoff + pd.Timedelta(seconds=1)
+            parent_df = snap.frames[parent]
+            # 1) Plant a future-timestamped copy of an existing referenced parent key with extreme values
+            #    (catches builders that forget `parent.time < cutoff` on depth-2 joins without mutating past child rows).
+            ref_vals = base[col].dropna().unique()[:1]
+            if len(ref_vals) > 0:
+                matched_p = parent_df[parent_df[p.key] == ref_vals[0]].head(1).copy()
+                if not matched_p.empty:
+                    p_tz = parent_df[p.time].dtype.tz if isinstance(parent_df[p.time].dtype, pd.DatetimeTZDtype) else None
+                    p_ts = cutoff + pd.Timedelta(seconds=1)
+                    if p_tz is not None and p_ts.tzinfo is None:
+                        p_ts = p_ts.tz_localize(p_tz)
+                    matched_p[p.time] = p_ts
+                    p_prot = {p.time, p.key, *p.links}
+                    for pcol in matched_p.select_dtypes("number").columns:
+                        if pcol not in p_prot:
+                            _safe_set_extreme(matched_p, pcol, extreme_value)
+                    snap.frames[parent] = pd.concat([snap.frames[parent], matched_p], ignore_index=True)
+                    planted += len(matched_p)
+            # 2) Plant a brand-new late parent + matching future child row at cutoff + 1s
+            new_parent = parent_df.head(1).copy()
+            all_pkeys = parent_df[p.key].dropna()
+            if len(all_pkeys) > 0 and pd.api.types.is_numeric_dtype(all_pkeys) and not pd.api.types.is_bool_dtype(all_pkeys):
+                new_id = int(all_pkeys.max()) + 1 if pd.api.types.is_integer_dtype(all_pkeys) else float(all_pkeys.max()) + 1.0
+            else:
+                new_id = f"__late_{parent}_0"
+            new_parent[p.key] = new_id
+            p_tz = parent_df[p.time].dtype.tz if isinstance(parent_df[p.time].dtype, pd.DatetimeTZDtype) else None
+            p_ts = cutoff + pd.Timedelta(seconds=1)
+            if p_tz is not None and p_ts.tzinfo is None:
+                p_ts = p_ts.tz_localize(p_tz)
+            new_parent[p.time] = p_ts
+            p_prot = {p.time, p.key, *p.links}
+            for pcol in new_parent.select_dtypes("number").columns:
+                if pcol not in p_prot:
+                    _safe_set_extreme(new_parent, pcol, extreme_value)
             snap.frames[parent] = pd.concat([snap.frames[parent], new_parent], ignore_index=True)
             child = base.head(1).copy()
-            child[col] = new_parent[p.key].iloc[0]
-            child[t.time] = cutoff - pd.Timedelta(days=1)
+            child[col] = new_id
+            c_ts = cutoff + pd.Timedelta(seconds=1)
+            if t_tz is not None and c_ts.tzinfo is None:
+                c_ts = c_ts.tz_localize(t_tz)
+            child[t.time] = c_ts
             snap.frames[name] = pd.concat([snap.frames[name], child], ignore_index=True)
             planted += 2
     return planted
@@ -104,7 +160,9 @@ def compare_feature_frames(a: pd.DataFrame, b: pd.DataFrame, *, rtol: float = 1e
     for c in a.columns:
         x, y = a[c], b[c]
         if pd.api.types.is_numeric_dtype(x) and pd.api.types.is_numeric_dtype(y):
-            ok = np.isclose(x.astype(float), y.astype(float), rtol=rtol, atol=atol, equal_nan=True).all()
+            xa = x.to_numpy(dtype=np.float64, na_value=np.nan)
+            ya = y.to_numpy(dtype=np.float64, na_value=np.nan)
+            ok = bool(np.isclose(xa, ya, rtol=rtol, atol=atol, equal_nan=True).all())
         else:
             both_na = x.isna().to_numpy() & y.isna().to_numpy()
             eq = (x.astype(str) == y.astype(str)).to_numpy()

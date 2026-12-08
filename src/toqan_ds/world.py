@@ -17,9 +17,12 @@ Key invariants:
 
 from __future__ import annotations
 
+import datetime
+import decimal
 import json
 import os
 import re
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -82,23 +85,68 @@ def _normalize_nested_value(val: Any) -> Any:
 
 
 def sanitize_frame_for_duckdb(frame: pd.DataFrame) -> pd.DataFrame:
-    """Return ``frame`` (zero-copy when already clean) with nested ndarray/dict columns made DuckDB-safe.
+    """Return ``frame`` (zero-copy when already clean) with nested/exotic columns made DuckDB-safe.
 
-    DuckDB's pandas scanner raises ``NotImplementedException`` on object columns containing
-    fixed-width numpy string arrays (``<U...``), which commonly appear when reading Parquet
-    ``list<string>`` columns via pandas/pyarrow. Normalizing those columns to plain Python
-    ``list[str]`` lets DuckDB expose them natively as ``VARCHAR[]`` without touching scalar tables.
+    Handles:
+    - Fixed-width numpy string/date arrays (``list<...>`` from Parquet) -> plain Python ``list[str]``.
+    - Dict/set/struct object columns -> deterministic JSON strings.
+    - Timezone-aware datetime columns -> UTC tz-naive ``datetime64[ns]``.
+    - Object columns holding ``uuid.UUID``, ``decimal.Decimal``, ``datetime.date``, ``bytes``,
+      or mixed scalar Python types -> clean scalar dtypes DuckDB scans cleanly.
     """
-    nested_cols = [c for c in frame.columns if is_nested_column(frame[c])]
-    if not nested_cols:
-        return frame
-    out = frame.copy(deep=False)
-    for c in nested_cols:
+    needs_fix: dict[str, str] = {}
+    for c in frame.columns:
         s = frame[c]
-        if is_list_like_column(s):
+        if is_nested_column(s):
+            needs_fix[c] = "list" if is_list_like_column(s) else "json"
+            continue
+        if isinstance(s.dtype, pd.DatetimeTZDtype):
+            needs_fix[c] = "tz"
+            continue
+        if pd.api.types.is_object_dtype(s):
+            sample = s.dropna().head(32)
+            if sample.empty:
+                continue
+            types_seen = {type(v) for v in sample}
+            if any(issubclass(t, uuid.UUID) for t in types_seen) or any(
+                issubclass(t, (bytes, bytearray, memoryview)) for t in types_seen
+            ):
+                needs_fix[c] = "str"
+            elif all(issubclass(t, (decimal.Decimal, int, float)) and not issubclass(t, bool) for t in types_seen) and any(
+                issubclass(t, decimal.Decimal) for t in types_seen
+            ):
+                needs_fix[c] = "decimal"
+            elif all(issubclass(t, (datetime.date, datetime.datetime, pd.Timestamp)) for t in types_seen):
+                needs_fix[c] = "date"
+            elif len(types_seen) > 1:
+                # Mixed scalar types (e.g. int + str) can trip DuckDB pandas scanner
+                non_num = [t for t in types_seen if not issubclass(t, (int, float, np.number)) or issubclass(t, bool)]
+                if non_num:
+                    needs_fix[c] = "str"
+
+    if not needs_fix:
+        return frame
+
+    out = frame.copy(deep=False)
+    for c, kind in needs_fix.items():
+        s = frame[c]
+        if kind == "list":
             out[c] = s.map(_normalize_nested_value)
-        else:
+        elif kind == "json":
             out[c] = s.map(lambda v: None if v is None else json.dumps(v, sort_keys=True, default=str))
+        elif kind == "tz":
+            out[c] = s.dt.tz_convert("UTC").dt.tz_localize(None)
+        elif kind == "decimal":
+            out[c] = pd.to_numeric(s, errors="coerce")
+        elif kind == "date":
+            dt = pd.to_datetime(s, errors="coerce", utc=True)
+            out[c] = dt.dt.tz_localize(None)
+        elif kind == "str":
+            out[c] = s.map(
+                lambda v: None
+                if v is None or (isinstance(v, float) and np.isnan(v))
+                else (v.decode("utf-8", errors="replace") if isinstance(v, (bytes, bytearray)) else str(v))
+            )
     return out
 
 
@@ -180,10 +228,14 @@ def infer_snapshot_spec(
     frames: dict[str, pd.DataFrame],
     time_columns: dict[str, str],
     key_columns: tuple[str, ...] | list[str] = (),
+    *,
+    primary_keys: dict[str, str | None] | None = None,
+    foreign_keys: dict[str, dict[str, str]] | None = None,
 ) -> SnapshotSpec:
-    """Infer primary keys and foreign-key links across tables.
+    """Infer primary keys and foreign-key links across tables (or apply explicit schema metadata).
 
     Primary key preference per table (skipping float, bool, datetime, and nested columns):
+    0. Explicit ``primary_keys[table]`` when provided and present in ``frame.columns``.
     1. Any column in ``key_columns`` that exists in a static table and is unique and non-null.
     2. Any ``id`` / ``*_id`` column that is unique and non-null.
     3. Cross-table shared column: any unique, non-null, non-float column whose name also
@@ -192,10 +244,13 @@ def infer_snapshot_spec(
     4. Fallback: column 0 if unique, non-null, and non-float.
     5. Timed-table fallback: any column in ``key_columns`` that is unique and non-null.
 
-    Foreign-key links are inferred wherever a column matches another table's inferred primary key.
+    Foreign-key links use explicit ``foreign_keys[table]`` when provided, otherwise infer
+    wherever a column matches another table's inferred primary key.
     """
     preferred = list(key_columns)
     preferred_set = set(preferred)
+    explicit_pks = dict(primary_keys or {})
+    explicit_fks = {t: dict(m) for t, m in (foreign_keys or {}).items()}
 
     # Precompute column presence across tables for cross-table PK detection
     col_tables: dict[str, set[str]] = {}
@@ -208,6 +263,10 @@ def infer_snapshot_spec(
         found: str | None = None
         is_timed = name in time_columns
         time_col = time_columns.get(name)
+        if name in explicit_pks:
+            pk_val = explicit_pks[name]
+            keys[name] = pk_val if (pk_val and pk_val in frame.columns) else None
+            continue
         if len(frame.columns):
             # 1. Explicit preferred key columns on static tables
             if not is_timed:
@@ -215,13 +274,19 @@ def infer_snapshot_spec(
                     if col in frame.columns and _is_pk_candidate(frame[col]):
                         found = col
                         break
-            # 2. id / *_id naming convention
+            # 2. id / *_id / *Id naming convention
             if found is None:
                 for col in frame.columns:
                     if col == time_col or (is_timed and col in preferred_set):
                         continue
-                    low = str(col).lower()
-                    if (low == "id" or low.endswith("_id")) and _is_pk_candidate(frame[col]):
+                    col_str = str(col)
+                    low = col_str.lower()
+                    is_id_name = (
+                        low == "id"
+                        or low.endswith("_id")
+                        or (len(col_str) > 2 and col_str.endswith("Id"))
+                    )
+                    if is_id_name and _is_pk_candidate(frame[col]):
                         found = col
                         break
             # 3. Cross-table shared column BEFORE column-0 fallback
@@ -248,13 +313,20 @@ def infer_snapshot_spec(
 
     tables = {}
     for name, frame in frames.items():
-        links = {
-            c: other
-            for other, k in keys.items()
-            if other != name and k is not None
-            for c in frame.columns
-            if c == k and c != keys[name]
-        }
+        if name in explicit_fks:
+            links = {
+                fk_col: target
+                for fk_col, target in explicit_fks[name].items()
+                if target != name and target in frames and fk_col in frame.columns
+            }
+        else:
+            links = {
+                c: other
+                for other, k in keys.items()
+                if other != name and k is not None
+                for c in frame.columns
+                if c == k and c != keys[name]
+            }
         tables[name] = TableSpec(
             key=keys[name],
             time=time_columns.get(name),

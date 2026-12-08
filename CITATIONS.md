@@ -25,3 +25,15 @@ relational deep learning, analytical query engines, and gradient-boosted trees.
    Ke, G., Meng, Q., Finley, T., Wang, T., Chen, W., Ma, W., Ye, Q., & Liu, T.-Y. (2017).
    *LightGBM: A Highly Efficient Gradient Boosting Decision Tree*.
    Advances in Neural Information Processing Systems (NeurIPS 2017), 30.
+
+5. **RelArena-α**
+   Hayler, A., Flöge, K., Arazi, A., Ranjan, R., Leskovec, J., et al. (2026).
+   *Advancing Open and Reproducible Relational Learning: RelArena-α, TabPFN-Rel and RPI*.
+   arXiv:2608.16319.
+   https://arxiv.org/abs/2608.16319
+
+6. **RelBench**
+   Robinson, J., Ranjan, R., Hu, W., Huang, K., Han, J., Dobles, A., Fey, M., Lenssen, J. E., Yuan, Y., Zhang, Z., He, X., & Leskovec, J. (2024).
+   *RelBench: A Benchmark for Deep Learning on Relational Databases*.
+   arXiv:2407.20060.
+   https://arxiv.org/abs/2407.20060

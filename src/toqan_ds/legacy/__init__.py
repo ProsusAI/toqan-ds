@@ -1,0 +1,175 @@
+# Copyright (c) 2026 MIH AI B.V. Licensed under the Apache License, Version 2.0.
+# SPDX-License-Identifier: Apache-2.0
+# License text: http://www.apache.org/licenses/LICENSE-2.0
+
+"""Legacy reproducible baselines preserved for backwards compatibility and future iteration.
+
+Everything in ``toqan_ds.legacy`` is explicitly tagged ``legacy``:
+
+- :mod:`toqan_ds.legacy.dfs_v0`: Reproducible fixed-window Heuristic DFS-full
+  (``preset="dfs_full"`` / :func:`dfs_full`, with ``7/28/90d`` windows, category
+  ``mode``/``last``, depth-2 parent-of-child aggregates, lifetime + last-20 ``history``
+  block, and numeric ``gap_flags``), plus the ``v0.0.1`` hardened DuckDB DFS baseline
+  (``preset="v2"``) and bare fixed-window baseline (``preset="v1"``). New workflows should
+  prefer the default ``v0.1.0`` DFS v3+ engine via :func:`toqan_ds.build_dfs_features`.
+- :mod:`toqan_ds.legacy.event_sequence`: Deterministic chronological Event Sequence
+  serialization heuristic (multi-table pre-cutoff DuckDB aggregation, optional carry/entity
+  columns, full-history window summaries, inter-event gaps, PII redaction, and oldest-first
+  token-budget capping).
+- :mod:`toqan_ds.legacy.decision_prompt`: Deterministic ``lite_table`` / compact-row
+  renderers, decision-model prompts (``binary``, ``count``, SHA-256 shuffled ``ranking``,
+  and two-arm ``uplift``), single-pass answer-token readouts, two-order probability
+  averaging, and the 12-class log-space count decoders (``A``, ``B``, ``C``, ``D``).
+"""
+
+from __future__ import annotations
+
+from .decision_prompt import (
+    COUNT_BLOCK_SCHEMA,
+    COUNT_DECODERS,
+    DEFAULT_CANDIDATE_MAX_CHARS,
+    EDGES_12,
+    LEGACY_LITE_TABLE_VERSION,
+    LEGACY_PROMPT_VERSION,
+    LEGACY_RANKING_SHUFFLE_VERSION,
+    Q_POINTS,
+    Candidate,
+    ColumnSpec,
+    DecisionPrompt,
+    DecisionPromptError,
+    DecisionReadout,
+    ProtocolCard,
+    RankingLayout,
+    RenderedLiteTable,
+    assign_bin,
+    average_two_order_probs,
+    bin_labels,
+    build_binary_prompt,
+    build_count_prompt,
+    build_decision_prompt,
+    build_ranking_prompt,
+    build_uplift_prompt,
+    build_uplift_prompts,
+    candidate_from_row,
+    combine_uplift,
+    decode_count,
+    decode_count_expected,
+    decode_count_logmean,
+    decode_count_median,
+    decode_count_peak,
+    fit_count_block,
+    fit_quantile_bins,
+    format_lite_table,
+    layout_candidates,
+    logprobs_to_probs,
+    option_keys,
+    render_compact_row,
+    restricted_softmax,
+    select_count_decoder,
+    shuffle_key,
+    uplift_score,
+)
+from .dfs_v0 import (
+    HISTORY_LAST_N,
+    LEGACY_DFS_FULL_PRESET,
+    LEGACY_DFS_FULL_VERSION,
+    LEGACY_DFS_V0_PRESET,
+    LEGACY_DFS_V1_PRESET,
+    apply_legacy_dfs_plan,
+    build_legacy_dfs_features,
+    dfs_full,
+    legacy_dfs,
+)
+from .event_sequence import (
+    DEFAULT_PRIVACY,
+    DEFAULT_SUMMARY,
+    DEFAULT_WINDOWS_DAYS,
+    LEGACY_EVENT_SEQUENCE_VERSION,
+    EventField,
+    EventLeakageError,
+    EventSequenceConfig,
+    EventSequenceError,
+    EventSequenceResult,
+    EventSourceSpec,
+    PostCutoffError,
+    PrivacyConfig,
+    RenderedEventSequence,
+    apply_event_sequence_plan,
+    approx_tokens,
+    build_event_sequences,
+    format_event_sequence,
+    redact,
+)
+
+__all__ = [
+    "COUNT_BLOCK_SCHEMA",
+    "COUNT_DECODERS",
+    "DEFAULT_CANDIDATE_MAX_CHARS",
+    "DEFAULT_PRIVACY",
+    "DEFAULT_SUMMARY",
+    "DEFAULT_WINDOWS_DAYS",
+    "EDGES_12",
+    "HISTORY_LAST_N",
+    "LEGACY_DFS_FULL_PRESET",
+    "LEGACY_DFS_FULL_VERSION",
+    "LEGACY_DFS_V0_PRESET",
+    "LEGACY_DFS_V1_PRESET",
+    "LEGACY_EVENT_SEQUENCE_VERSION",
+    "LEGACY_LITE_TABLE_VERSION",
+    "LEGACY_PROMPT_VERSION",
+    "LEGACY_RANKING_SHUFFLE_VERSION",
+    "Q_POINTS",
+    "Candidate",
+    "ColumnSpec",
+    "DecisionPrompt",
+    "DecisionPromptError",
+    "DecisionReadout",
+    "EventField",
+    "EventLeakageError",
+    "EventSequenceConfig",
+    "EventSequenceError",
+    "EventSequenceResult",
+    "EventSourceSpec",
+    "PostCutoffError",
+    "PrivacyConfig",
+    "ProtocolCard",
+    "RankingLayout",
+    "RenderedEventSequence",
+    "RenderedLiteTable",
+    "apply_event_sequence_plan",
+    "apply_legacy_dfs_plan",
+    "approx_tokens",
+    "assign_bin",
+    "average_two_order_probs",
+    "bin_labels",
+    "build_binary_prompt",
+    "build_count_prompt",
+    "build_decision_prompt",
+    "build_event_sequences",
+    "build_legacy_dfs_features",
+    "build_ranking_prompt",
+    "build_uplift_prompt",
+    "build_uplift_prompts",
+    "candidate_from_row",
+    "combine_uplift",
+    "decode_count",
+    "decode_count_expected",
+    "decode_count_logmean",
+    "decode_count_median",
+    "decode_count_peak",
+    "dfs_full",
+    "fit_count_block",
+    "fit_quantile_bins",
+    "format_event_sequence",
+    "format_lite_table",
+    "layout_candidates",
+    "legacy_dfs",
+    "logprobs_to_probs",
+    "option_keys",
+    "redact",
+    "render_compact_row",
+    "restricted_softmax",
+    "select_count_decoder",
+    "shuffle_key",
+    "uplift_score",
+]

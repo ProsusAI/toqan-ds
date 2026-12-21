@@ -88,6 +88,8 @@ preds = ds.predict(test_df, {"customers": customers, "orders": orders})
 
 Self-computed standalone benchmark results and rankings across the 21 RelBench v1 tasks — evaluated with `PriorLabs/relarena` (`relarena-α`) against `fastdfs==1.2` on frozen `LightGBM` and `Kumo-Tabular-L`, together with methodology, confidence intervals, cold featurization runtime/RAM profiles, and third-party licence & trademark disclosures — are reported in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
 
+**`v0.1.1` update:** Replaces transductive batch `pct_rank_*` with strictly inductive historical peer standing (`causal_peer_rank_*`), adds DuckDB 1.2 compatibility and review fixes, and includes a verified 21-task non-transductive RelArena replay (self-computed point-estimate Elo; confidence intervals overlap; not endorsed by Prior Labs) — see [`CHANGELOG.md`](CHANGELOG.md) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
 ## Legacy Baselines
 
 Legacy baselines remain available under `toqan_ds.legacy`.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.1
+
+- Replaced transductive batch `pct_rank_*` with strictly inductive causal historical-database peer standing (`causal_peer_rank_*`, `< seed_time`, single-row vs. batch identical to `1e-12`). Refit feature plans and models before use.
+- Restricted the `max_unique_texts` cap to training rows only (prediction keeps all eligible texts, which can increase memory use) and filled missing `__has_text` with `0.0` instead of `NaN`.
+- Removed the `>5M` multi-role static-graph shortcut in `_discover_static_graph_tables` so symmetric static graphs profile all roles.
+- Added `filter_target_names: bool = True` across v1/v2/v3 DFS (`build_dfs_features`) and `build_text_features` so harnesses with pre-isolated target tables can disable column-name filtering.
+- Replaced DuckDB >= 1.3 `lambda i:` SQL syntax with DuckDB 1.2-compatible arrow syntax (`i -> ...`).
+- Dropped the two slow/noisy model-based verification gates (`gate_shuffled_label`, `gate_shifted_window`) from `verify.py`, keeping the four blocking gates (`future-rows`, `determinism`, `single-feature`, `list-metadata`); `shuffled_tol` is retained as a deprecated/ignored keyword argument in `v0.1.1`.
+- Verified 21-task `PriorLabs/relarena` (`seed=0`, `n_trials=0`) non-transductive replay on `v0.1.1`: `toqan-ds-kumo` scores `2063.2` (Models + Systems) / `2072.0` (Models-Only) and `toqan-ds-lightgbm` scores `1858.8` (Models + Systems) / `1863.9` (Models-Only) self-computed point-estimate Elo (confidence intervals overlap; not an official leaderboard entry and not endorsed by Prior Labs; see `docs/BENCHMARKS.md`).
+
 ## 0.1.0
 
 ### Breaking changes

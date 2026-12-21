@@ -38,8 +38,8 @@ from toqan_ds.text_features import _encode_unique_st
 from toqan_ds.verify import verify_no_future_leakage
 
 
-def test_version_is_0_1_0():
-    assert __version__ == "0.1.0"
+def test_version_is_0_1_1():
+    assert __version__ == "0.1.1"
 
 
 def test_stationary_outcome_history_default_and_target_isolated_cache_keys():

@@ -33,6 +33,7 @@ import os
 import re
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import duckdb
@@ -143,6 +144,7 @@ def _profile_table_columns(
     reserved: set[str],
     time_col: str | None,
     cutoff: pd.Timestamp | None,
+    filter_target_names: bool = True,
 ) -> dict[str, str]:
     """Infer column types (number/boolean/category/id/date/list) strictly on training-world rows."""
     if time_col and cutoff is not None and time_col in frame.columns:
@@ -163,7 +165,7 @@ def _profile_table_columns(
 
     types: dict[str, str] = {}
     for col in frame.columns:
-        if col in reserved or not IDENT.match(str(col)) or FORBIDDEN.search(str(col)):
+        if col in reserved or not IDENT.match(str(col)) or (filter_target_names and FORBIDDEN.search(str(col))):
             continue
         s = sub[col]
         if is_nested_column(s):
@@ -1380,13 +1382,16 @@ def build_dfs_features(
     memory_limit: str | None = None,
     temp_directory: str | os.PathLike[str] | None = None,
     float32_output: bool | None = None,
+    filter_target_names: bool = True,
 ) -> DfsBuildResult:
     """Fit a point-in-time DuckDB DFS plan on training rows and compute features for ``examples``.
 
+    Disable ``filter_target_names`` only when targets are isolated from feature tables.
+
     Supported presets:
     - ``preset="v3"`` (default in ``v0.1.0``): schema-driven DuckDB DFS v3+ engine (multi-scale
-      exponential decay, k-th recency & inter-event gaps, temporal entropy, macro/within-cutoff
-      ranks, 2-hop bipartite ASOF message passing, peer/cohort context, calendar-drift guard,
+      exponential decay, k-th recency & inter-event gaps, temporal entropy, macro normalization,
+      2-hop bipartite ASOF message passing, peer/cohort context, calendar-drift guard,
       compact budgeting, and ``float32`` output).
     - ``preset="v2"`` (legacy ``v0.0.1``): hardened single-pass DuckDB DFS baseline (also exposed
       via :func:`toqan_ds.legacy.legacy_dfs`).
@@ -1419,7 +1424,7 @@ def build_dfs_features(
             temp_directory=temp_directory,
             float32_output=True if float32_output is None else bool(float32_output),
             entity_key_fn=_entity_key,
-            profile_fn=_profile_table_columns,
+            profile_fn=partial(_profile_table_columns, filter_target_names=filter_target_names),
             find_children_fn=_find_child_tables,
             find_lookups_fn=_find_entity_lookup_tables,
             supervised_selector_fn=select_compact_features_supervised,
@@ -1488,7 +1493,13 @@ def build_dfs_features(
     for lname in lookups_raw:
         tspec = snap.spec.tables[lname]
         reserved = {c for c in (tspec.key, tspec.time, *tspec.links) if c}
-        col_types = _profile_table_columns(snap.frames[lname], reserved=reserved, time_col=None, cutoff=None)
+        col_types = _profile_table_columns(
+            snap.frames[lname],
+            reserved=reserved,
+            time_col=None,
+            cutoff=None,
+            filter_target_names=filter_target_names,
+        )
         if preset_norm == "v1":
             col_types = {c: k for c, k in col_types.items() if k != "list"}
         if col_types:
@@ -1508,6 +1519,7 @@ def build_dfs_features(
             reserved=reserved,
             time_col=tspec.time,
             cutoff=last_train_cutoff,
+            filter_target_names=filter_target_names,
         )
         # Drop nested list cols on child tables from depth-1 aggregations (kept on static lookups)
         col_types = {c: k for c, k in col_types.items() if k != "list"}
@@ -1525,6 +1537,7 @@ def build_dfs_features(
                 reserved=p_reserved,
                 time_col=pspec.time,
                 cutoff=last_train_cutoff if pspec.time else None,
+                filter_target_names=filter_target_names,
             )
             p_nums = sorted(c for c, k in p_types.items() if k == "number")
             p_cats = sorted(c for c, k in p_types.items() if k == "category")[:MAX_PARENT_CAT_COLS]

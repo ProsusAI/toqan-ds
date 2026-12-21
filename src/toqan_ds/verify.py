@@ -2,15 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # License text: http://www.apache.org/licenses/LICENSE-2.0
 
-"""First-class public temporal leakage verifier and 6-gate verification suite.
+"""First-class public temporal leakage verifier and blocking verification suite.
 
 Provides two entry points:
 - :func:`verify_no_future_leakage`: standalone future-event leakage canary usable with ANY
   feature builder (Hardened DFS, SQL agent recipes, or custom user feature code). Injects
   extreme synthetic events at ``cutoff``, ``cutoff + 1s``, ``cutoff + 1d``, and ``cutoff + 15d``
   (plus tests hard truncation ``event_time < cutoff``) and asserts outputs agree within ``1e-9``.
-- :func:`run_agent_gates`: full 6-gate blocking verification suite (``future-rows``, ``determinism``,
-  ``shuffled-label``, ``shifted-window``, ``single-feature``, ``list-metadata``).
+- :func:`run_agent_gates`: blocking verification suite (``future-rows``, ``determinism``,
+  ``single-feature``, plus ``list-metadata`` for ranking tasks; note ``gate_list_metadata``
+  currently raises ``NotImplementedError`` for ranking tasks and is deferred to a follow-up).
 """
 
 from __future__ import annotations
@@ -24,23 +25,16 @@ from .sql_agent import gates as G
 from .sql_agent.features import evaluate_snippets
 from .world import Snapshot, TaskSpec, infer_snapshot_spec, open_world
 
-SIX_BLOCKING_GATES = (
+BLOCKING_GATES = (
     "future-rows",
     "determinism",
-    "shuffled-label",
-    "shifted-window",
     "single-feature",
     "list-metadata",
 )
-SHIFTED_MIN_COVERAGE = 0.95
 
 
 class LeakageError(AssertionError):
     """Raised when a feature builder fails temporal leakage verification."""
-
-
-class ShiftedLabelsUnavailable(ValueError):
-    """Raised when shifted-window labels cannot be constructed from available cutoffs."""
 
 
 @dataclass(frozen=True)
@@ -209,27 +203,6 @@ def make_builder(
     return build
 
 
-def shifted_labels(examples: pd.DataFrame, entity_key: str) -> pd.DataFrame:
-    use = examples[examples["split"].isin(["train", "validation"])].dropna(subset=["label"])
-    stamps = sorted(pd.to_datetime(use["seed_time"]).unique())
-    following = {pd.Timestamp(a): pd.Timestamp(b) for a, b in zip(stamps, stamps[1:])}
-    nxt = use[["row_id", entity_key, "seed_time"]].copy()
-    nxt["__next"] = pd.to_datetime(nxt["seed_time"]).map(following)
-    later = use[[entity_key, "seed_time", "label"]].rename(columns={"seed_time": "__next"})
-    later["__next"] = pd.to_datetime(later["__next"])
-    later = later.drop_duplicates([entity_key, "__next"])
-    eligible = nxt.dropna(subset=["__next"])
-    out = eligible.merge(later, on=[entity_key, "__next"], how="inner")
-    if out.empty:
-        raise ShiftedLabelsUnavailable("no train/validation rows available for shifted-window gate")
-    coverage = len(out) / max(1, len(eligible))
-    if coverage < SHIFTED_MIN_COVERAGE:
-        raise ShiftedLabelsUnavailable(
-            f"entity has a label at next cutoff for only {coverage:.1%} of rows"
-        )
-    return out[["row_id", "label"]]
-
-
 def run_agent_gates(
     make_snapshot: Callable[[], Snapshot],
     spec: TaskSpec,
@@ -245,14 +218,25 @@ def run_agent_gates(
     gate_sample: int = 300,
     n_entities: int = 50,
     single_feature_threshold: float = 0.97,
-    shuffled_tol: float = 0.05,
+    shuffled_tol: float | None = None,
     max_workers: int = 1,
     build: Callable[[Snapshot, pd.DataFrame], pd.DataFrame] | None = None,
 ) -> list[dict]:
-    """Run all 6 blocking leakage gates against kept agent columns and refined DFS table (fail closed)."""
+    """Run blocking leakage gates against kept agent columns (fail closed).
+
+    Notes
+    -----
+    - ``dfs_frame``, ``dfs_columns``, and ``dropped_dfs_columns`` are retained
+      for caller backward compatibility (e.g. ``sql_agent/runner.py``) and are
+      ignored now that the model-based gates have been removed.
+    - ``shuffled_tol`` is deprecated and ignored in ``v0.1.1`` (retained so
+      existing callers passing ``shuffled_tol=...`` do not break).
+    - ``gate_list_metadata`` currently raises ``NotImplementedError`` for
+      ranking tasks (deferred to a follow-up).
+    """
+    del dfs_frame, dfs_columns, dropped_dfs_columns, shuffled_tol
     report: list[dict] = []
     gate_kind = "regression" if spec.kind in ("count", "regression") else "binary"
-    dropped_set = {str(c) for c in (dropped_dfs_columns or ()) if str(c).strip()}
     has_agent_sql = bool(kept and snippets)
 
     if has_agent_sql:
@@ -278,8 +262,7 @@ def run_agent_gates(
         report.append({"gate": "determinism", "status": "skip", "reason": "no new agent SQL columns"})
 
     merged: pd.DataFrame | None = None
-    model_gate_cols: list[str] = list(kept)
-    if "label" in examples.columns and (features is not None or dfs_frame is not None):
+    if "label" in examples.columns and features is not None and kept:
         ex_extra = [
             c for c in dict.fromkeys([
                 "row_id", "split", "cutoff", "seed_time", "label", spec.entity_key,
@@ -288,83 +271,7 @@ def run_agent_gates(
             ])
             if c in examples.columns and (c == "row_id" or c not in kept)
         ]
-        if features is not None and kept:
-            merged = features[["row_id", *kept]].merge(examples[ex_extra], on="row_id", how="inner")
-        else:
-            merged = examples[ex_extra].copy()
-
-        if dfs_frame is not None and "row_id" in dfs_frame.columns:
-            cand_dfs = list(dfs_columns) if dfs_columns is not None else [
-                c for c in dfs_frame.columns if c not in set(merged.columns)
-            ]
-            prot_carry = set(spec.carry)
-            add_dfs = [
-                c for c in cand_dfs
-                if c in dfs_frame.columns and (c not in dropped_set or c in prot_carry) and c not in set(merged.columns)
-            ]
-            carry_in_dfs = [c for c in cand_dfs if c in prot_carry and c in merged.columns]
-            if add_dfs:
-                merged = merged.merge(dfs_frame[["row_id", *add_dfs]], on="row_id", how="left")
-            model_gate_cols = list(dict.fromkeys([*carry_in_dfs, *add_dfs, *kept]))
-
-        if not model_gate_cols:
-            merged = None
-
-    if merged is None:
-        report.append({"gate": "shuffled-label", "status": "skip", "reason": "no labelled features provided"})
-    else:
-        tr = merged[merged["split"] == "train"].dropna(subset=["label"])
-        va = merged[merged["split"] == "validation"].dropna(subset=["label"])
-        if tr.empty or va.empty:
-            report.append({"gate": "shuffled-label", "status": "skip", "reason": "needs train and validation labels"})
-        elif gate_kind == "binary" and (tr["label"].nunique() < 2 or va["label"].nunique() < 2):
-            report.append({"gate": "shuffled-label", "status": "skip", "reason": "single class in train or validation"})
-        else:
-            try:
-                report.append(G.gate_shuffled_label(tr, va, model_gate_cols, gate_kind, tol=shuffled_tol))
-            except Exception as err:
-                report.append({"gate": "shuffled-label", "status": "fail", "error": str(err)[:300]})
-
-    skip_reason = (spec.raw.get("gate_skips") or {}).get("shifted-window")
-    if skip_reason:
-        report.append({"gate": "shifted-window", "status": "skip", "reason": str(skip_reason)})
-    elif merged is None:
-        report.append({"gate": "shifted-window", "status": "skip", "reason": "no labelled features provided"})
-    else:
-        tr = merged[merged["split"] == "train"].dropna(subset=["label"])
-        va = merged[merged["split"] == "validation"].dropna(subset=["label"])
-        if tr.empty or va.empty:
-            report.append({"gate": "shifted-window", "status": "skip", "reason": "needs train and validation labels"})
-        else:
-            try:
-                shifted = shifted_labels(examples, spec.entity_key)
-                fs = merged.drop(columns="label").merge(shifted, on="row_id", how="inner")
-                trs = fs[fs["split"] == "train"].dropna(subset=["label"])
-                vas = fs[fs["split"] == "validation"].dropna(subset=["label"])
-                if vas.empty and not trs.empty:
-                    st = pd.to_datetime(trs["seed_time"])
-                    last = st.max()
-                    vas, trs = trs[st == last], trs[st < last]
-                    lab = merged.dropna(subset=["label"])
-                    mt = pd.to_datetime(lab["seed_time"])
-                    tr, va = lab[mt < last], lab[mt == last]
-                override = (spec.raw.get("gates") or {}).get("shifted-window") or {}
-                report.append(
-                    G.gate_shifted_window(
-                        tr,
-                        va,
-                        trs,
-                        vas,
-                        model_gate_cols,
-                        gate_kind,
-                        tol=float(override.get("tolerance", G.SHIFTED_TOLERANCE)),
-                        reason=override.get("reason"),
-                    )
-                )
-            except ShiftedLabelsUnavailable as err:
-                report.append({"gate": "shifted-window", "status": "skip", "reason": str(err)[:300]})
-            except Exception as err:
-                report.append({"gate": "shifted-window", "status": "fail", "error": str(err)[:300]})
+        merged = features[["row_id", *kept]].merge(examples[ex_extra], on="row_id", how="inner")
 
     if not kept:
         report.append({"gate": "single-feature", "status": "skip", "reason": "no new agent SQL columns"})

@@ -9,7 +9,7 @@ Works in two modes:
   verification + any downstream tabular predictor. Zero API keys required.
 - **Data Scientist mode** (``llm=...``): Hardened DuckDB DFS + provider-agnostic Autonomous
   Relational Data Scientist operating inside a strict point-in-time sandbox (with train-only
-  inner-CV selection and 6 blocking leakage gates) + any downstream tabular predictor.
+  inner-CV selection and blocking leakage gates) + any downstream tabular predictor.
 """
 
 from __future__ import annotations

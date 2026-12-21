@@ -73,8 +73,16 @@ def test_sql_agent_full_loop_commit_prune_and_gates(ecommerce_fixture):
     assert "agent__premium_qty_180d" in res.features.columns
     assert res.recipe_checks["time_check"]["passed"] is True
     assert res.recipe_checks["stability"]["passed"] is True
+    assert [g["gate"] for g in res.gate_report] == [
+        "future-rows",
+        "determinism",
+        "single-feature",
+        "list-metadata",
+    ]
     assert any(g["gate"] == "future-rows" and g["status"] == "pass" for g in res.gate_report)
     assert any(g["gate"] == "determinism" and g["status"] == "pass" for g in res.gate_report)
+    assert any(g["gate"] == "single-feature" and g["status"] == "pass" for g in res.gate_report)
+    assert any(g["gate"] == "list-metadata" and g["status"] == "skip" for g in res.gate_report)
 
     combined = res.combined_features()
     assert "agent__premium_qty_180d" in combined.columns

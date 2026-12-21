@@ -108,3 +108,78 @@ def test_leakage_canary_catches_exact_cutoff_and_future_leak(ecommerce_fixture):
             entity_key="customer_id",
             raise_on_fail=True,
         )
+
+
+def test_blocking_gates_exclude_noisy_model_gates():
+    from toqan_ds.sql_agent import gates as G
+    from toqan_ds.verify import BLOCKING_GATES
+    from toqan_ds.world import TaskSpec
+
+    assert BLOCKING_GATES == ("future-rows", "determinism", "single-feature", "list-metadata")
+    assert not hasattr(G, "gate_shuffled_label")
+    assert not hasattr(G, "gate_shifted_window")
+    assert not hasattr(G, "SHIFTED_TOLERANCE")
+
+    rng = np.random.default_rng(0)
+    tr = pd.DataFrame({
+        "label": np.array([0, 1] * 50, dtype=float),
+        "clean_feat": rng.normal(size=100),
+        "leaky_feat": np.array([0, 1] * 50, dtype=float),
+    })
+    assert G.gate_single_feature(tr, ["clean_feat"], "binary")["status"] == "pass"
+    res_fail = G.gate_single_feature(tr, ["clean_feat", "leaky_feat"], "binary")
+    assert res_fail["status"] == "fail"
+    assert res_fail["flagged"] == ["leaky_feat"]
+
+    spec = TaskSpec(
+        task="t",
+        kind="binary",
+        metric="auroc",
+        entity="u",
+        entity_key="u",
+        cutoffs={"train": [], "validation": [], "test": []},
+    )
+    assert G.gate_list_metadata(spec)["status"] == "skip"
+
+
+def test_run_agent_gates_accepts_deprecated_shuffled_tol_and_dfs_kwargs():
+    from toqan_ds.verify import run_agent_gates
+    from toqan_ds.world import Snapshot, SnapshotSpec, TaskSpec
+
+    rng = np.random.default_rng(7)
+    n = 60
+    snap = Snapshot(SnapshotSpec(tables={}), {})
+    spec = TaskSpec(
+        task="t",
+        kind="binary",
+        metric="auroc",
+        entity="u",
+        entity_key="u",
+        cutoffs={"train": [], "validation": [], "test": []},
+    )
+    examples = pd.DataFrame({
+        "row_id": np.arange(n),
+        "split": ["train"] * n,
+        "cutoff": pd.to_datetime(["2025-01-01"] * n),
+        "seed_time": pd.to_datetime(["2025-01-01"] * n),
+        "u": np.arange(n),
+        "label": np.array([0.0, 1.0] * (n // 2)),
+    })
+    features = pd.DataFrame({"row_id": np.arange(n), "f1": rng.normal(size=n)})
+
+    report = run_agent_gates(
+        lambda: snap,
+        spec,
+        examples,
+        snippets=[],
+        kept=["f1"],
+        features=features,
+        dfs_frame=features,
+        dfs_columns=["f1"],
+        dropped_dfs_columns=["old_col"],
+        shuffled_tol=0.05,
+    )
+    by_gate = {entry["gate"]: entry for entry in report}
+    assert set(by_gate) == {"future-rows", "determinism", "single-feature", "list-metadata"}
+    assert by_gate["single-feature"]["status"] == "pass"
+    assert all(entry["status"] != "fail" for entry in report)

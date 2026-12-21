@@ -355,9 +355,16 @@ def test_dfs_v3_generality_across_three_topologies():
     assert any("month_entropy" in c for c in all_c1)
     assert any("gp_rate_posterior" in c for c in all_c1)
     assert any("gp_survival_prob" in c for c in all_c1)
-    # P2: macro normalization & within-cutoff percentile ranks
+    # Macro normalization and causal peer standing use historical events, not the prediction batch.
     assert any("norm_life_count" in c or "norm_count_28d" in c for c in all_c1)
-    assert any("pct_rank_" in c for c in all_c1)
+    assert any("causal_peer_rank_" in c for c in all_c1)
+    assert not any("pct_rank_" in c for c in all_c1)
+    batch = ex1.iloc[-10:].copy()
+    pd.testing.assert_frame_equal(
+        apply_dfs_plan(r1.plan, batch, tbl1).tail(1).reset_index(drop=True),
+        apply_dfs_plan(r1.plan, batch.tail(1), tbl1).reset_index(drop=True),
+        check_exact=False, atol=1e-6, rtol=1e-5,
+    )
     # P3: bipartite 2-hop A <- orders -> items
     assert any("orders__items__b_" in c or "orders__items__last_b_" in c for c in all_c1)
     # P4: peer/cohort context fired on bounded `segment`, NOT on 100%-unique `account_tag`, and seed__month dropped

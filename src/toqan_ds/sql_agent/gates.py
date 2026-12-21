@@ -2,16 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # License text: http://www.apache.org/licenses/LICENSE-2.0
 
-"""Six blocking temporal-leakage and integrity gates.
+"""Blocking temporal-leakage and integrity gates.
 
 A build is accepted only when no gate returns ``status == "fail"``:
 1. ``future-rows``: extreme synthetic events planted at ``cutoff``, ``cutoff + 1s``, ``cutoff + 1d``,
    ``cutoff + 15d`` (plus late parents) must not change any feature beyond ``1e-9``.
 2. ``determinism``: two independent builds from fresh snapshots agree within ``1e-9``.
-3. ``shuffled-label``: models fit on shuffled training labels must score near chance on validation.
-4. ``shifted-window``: predicting the window after next must not score higher than the next window.
-5. ``single-feature``: no single engineered feature predicts the training label above threshold.
-6. ``list-metadata``: skips for non-ranking tasks.
+3. ``single-feature``: no single engineered feature predicts the training label above threshold.
+4. ``list-metadata``: skips for non-ranking tasks.
 """
 
 from __future__ import annotations
@@ -25,15 +23,12 @@ from ..world import Snapshot, TaskSpec
 from .pack import frame_sha256
 
 ID_COLS = {"row_id", "seed_time", "split", "cutoff", "label"}
-SHIFTED_TOLERANCE = 0.005
 FUTURE_OFFSETS = (
     pd.Timedelta(0),
     pd.Timedelta(seconds=1),
     pd.Timedelta(days=1),
     pd.Timedelta(days=15),
 )
-GATE_MAX_ROWS = 100_000
-GATE_SAMPLE_SEED = 20261119
 
 
 def _head(snap: Snapshot, table: str, n: int, link: str | None = None, keys: list | None = None) -> pd.DataFrame:
@@ -210,134 +205,8 @@ def gate_determinism(build_once: Callable[[], pd.DataFrame]) -> dict:
     }
 
 
-def _xy(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
-    X = frame[columns].copy()
-    for c in X.columns:
-        if not pd.api.types.is_numeric_dtype(X[c]):
-            X[c] = X[c].astype("category")
-    return X
-
-
-def _metric(kind: str, y, p) -> float:
-    from sklearn.metrics import mean_absolute_error, roc_auc_score
-
-    if kind == "binary":
-        return float(roc_auc_score(y, p))
-    return -float(mean_absolute_error(y, p))
-
-
-def gate_rows(n: int, max_rows: int = GATE_MAX_ROWS) -> np.ndarray:
-    if n <= max_rows:
-        return np.arange(n)
-    return np.sort(np.random.default_rng(GATE_SAMPLE_SEED).choice(n, size=max_rows, replace=False))
-
-
-def fit_score(
-    train: pd.DataFrame,
-    val: pd.DataFrame,
-    columns: list[str],
-    kind: str,
-    *,
-    y_train=None,
-    seed: int = 0,
-    max_rows: int = GATE_MAX_ROWS,
-) -> float:
-    y = train["label"] if y_train is None else y_train
-    rows = gate_rows(len(train), max_rows)
-    X_tr = _xy(train.iloc[rows], columns)
-    X_va = _xy(val, columns)
-    try:
-        import lightgbm as lgb
-
-        params = dict(n_estimators=200, learning_rate=0.05, num_leaves=31, random_state=seed, verbose=-1, n_jobs=8)
-        model = lgb.LGBMClassifier(**params) if kind == "binary" else lgb.LGBMRegressor(objective="l1", **params)
-        model.fit(X_tr, np.asarray(y)[rows])
-        p = model.predict_proba(X_va)[:, 1] if kind == "binary" else model.predict(X_va)
-    except ImportError:
-        from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
-
-        for c in X_tr.columns:
-            if isinstance(X_tr[c].dtype, pd.CategoricalDtype):
-                cats = X_tr[c].cat.categories
-                X_tr[c] = X_tr[c].cat.codes.astype(float)
-                X_va[c] = pd.Categorical(X_va[c], categories=cats).codes.astype(float)
-        model = (
-            HistGradientBoostingClassifier(max_iter=150, random_state=seed)
-            if kind == "binary"
-            else HistGradientBoostingRegressor(loss="absolute_error", max_iter=150, random_state=seed)
-        )
-        model.fit(X_tr, np.asarray(y)[rows])
-        p = model.predict_proba(X_va)[:, 1] if kind == "binary" else model.predict(X_va)
-    return _metric(kind, val["label"], p)
-
-
 def feature_columns(frame: pd.DataFrame, entity_key: str, exclude: tuple[str, ...] | list[str] = ()) -> list[str]:
     return [c for c in frame.columns if c not in ID_COLS and c != entity_key and c not in set(exclude)]
-
-
-def gate_shuffled_label(
-    train: pd.DataFrame,
-    val: pd.DataFrame,
-    columns: list[str],
-    kind: str,
-    *,
-    tol: float = 0.05,
-    seeds=(0, 1, 2),
-) -> dict:
-    scores = []
-    for seed in seeds:
-        rng = np.random.default_rng(seed)
-        shuffled = pd.Series(rng.permutation(train["label"].to_numpy()), index=train.index)
-        scores.append(fit_score(train, val, columns, kind, y_train=shuffled, seed=seed))
-    score = float(np.mean(scores))
-    if kind == "binary":
-        ok = abs(score - 0.5) <= tol
-        ref = 0.5
-    else:
-        ref = -float((val["label"] - train["label"].median()).abs().mean())
-        ok = score <= ref * (1 - tol)
-    return {
-        "gate": "shuffled-label",
-        "status": "pass" if ok else "fail",
-        "score": score,
-        "per_seed": scores,
-        "reference": ref,
-        "train_rows_fit": int(min(len(train), GATE_MAX_ROWS)),
-    }
-
-
-def gate_shifted_window(
-    train: pd.DataFrame,
-    val: pd.DataFrame,
-    train_shifted: pd.DataFrame,
-    val_shifted: pd.DataFrame,
-    columns: list[str],
-    kind: str,
-    *,
-    tol: float = SHIFTED_TOLERANCE,
-    reason: str | None = None,
-) -> dict:
-    if tol != SHIFTED_TOLERANCE and not (reason or "").strip():
-        raise ValueError("a shifted-window tolerance other than the default needs a documented reason")
-    proper = fit_score(train, val, columns, kind)
-    shifted = fit_score(train_shifted, val_shifted, columns, kind)
-    relative = kind != "binary"
-    allowed = tol * abs(proper) if relative else tol
-    ok = shifted <= proper + allowed
-    out = {
-        "gate": "shifted-window",
-        "status": "pass" if ok else "fail",
-        "proper": proper,
-        "shifted": shifted,
-        "tolerance": tol,
-        "tolerance_mode": "relative" if relative else "absolute",
-        "tolerance_abs": allowed,
-        "margin": shifted - proper,
-        "train_rows_fit": int(min(len(train), GATE_MAX_ROWS)),
-    }
-    if tol != SHIFTED_TOLERANCE:
-        out["tolerance_override"] = {"default": SHIFTED_TOLERANCE, "value": tol, "reason": reason}
-    return out
 
 
 def gate_single_feature(

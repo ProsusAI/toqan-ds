@@ -239,6 +239,7 @@ def detect_text_columns(
     min_multiword_ratio: float = 0.25,
     min_unique: int = 20,
     max_cols: int = DEFAULT_MAX_COLS_PER_TABLE,
+    filter_target_names: bool = True,
 ) -> list[str]:
     """Schema-driven detection of genuine natural-language free-text columns.
 
@@ -266,7 +267,7 @@ def detect_text_columns(
     scored: list[tuple[float, str]] = []
     min_non_latin_chars = min(6.0, float(min_mean_chars))
     for col in frame.columns:
-        if col in reserved or not IDENT.match(str(col)) or FORBIDDEN.search(str(col)):
+        if col in reserved or not IDENT.match(str(col)) or (filter_target_names and FORBIDDEN.search(str(col))):
             continue
         s = sub[col]
         if (
@@ -520,6 +521,7 @@ def _discover_text_sources(
     train_count: int,
     max_sources: int,
     max_cols_per_table: int,
+    filter_target_names: bool,
     min_mean_chars: float = 18.0,
     min_multiword_ratio: float = 0.25,
     min_unique: int = 20,
@@ -554,6 +556,7 @@ def _discover_text_sources(
             min_multiword_ratio=min_multiword_ratio,
             min_unique=min_unique,
             max_cols=max_cols_per_table,
+            filter_target_names=filter_target_names,
         )
         if tcols:
             sources.append({
@@ -596,6 +599,7 @@ def _discover_text_sources(
                 min_multiword_ratio=min_multiword_ratio,
                 min_unique=min_unique,
                 max_cols=max_cols_per_table,
+                filter_target_names=filter_target_names,
             )
             if c_tcols and ("child", cname, link) not in seen_keys:
                 sources.append({
@@ -627,6 +631,7 @@ def _discover_text_sources(
                     min_multiword_ratio=min_multiword_ratio,
                     min_unique=min_unique,
                     max_cols=max_cols_per_table,
+                    filter_target_names=filter_target_names,
                 )
                 if p_tcols and ("parent", cname, link, pname) not in seen_keys:
                     sources.append({
@@ -826,64 +831,24 @@ def _aggregate_embeddings_for_source(
     uniq_map = {txt: i for i, txt in enumerate(uniq_texts)}
     txt_ids = np.fromiter((uniq_map[t] for t in texts_valid), dtype=np.int64, count=len(texts_valid))
 
-    # Cap unique texts deterministically by frequency without cross-split leakage.
-    # When fitting on train+eval (train_count < n_examples and fitted_svd_components is None),
-    # cap training pairs strictly using train-only frequencies and cap eval pairs independently
-    # using eval-only frequencies so eval rows neither mutate train rows nor lose eval-only text.
-    if len(uniq_texts) > max_unique_texts:
-        if train_count is not None and train_count < n_examples and fitted_svd_components is None:
-            tr_pair_mask = pos_arr < train_count
-            ev_pair_mask = ~tr_pair_mask
-
-            tr_counts = np.bincount(txt_ids[tr_pair_mask], minlength=len(uniq_texts))
-            tr_present = np.flatnonzero(tr_counts > 0).tolist()
-            if len(tr_present) > max_unique_texts:
-                tr_order = sorted(tr_present, key=lambda u: (-int(tr_counts[u]), uniq_texts[u]))
-                tr_keep_uid = np.zeros(len(uniq_texts), dtype=bool)
-                tr_keep_uid[tr_order[:max_unique_texts]] = True
-                keep_tr_pairs = tr_pair_mask & tr_keep_uid[txt_ids]
-            else:
-                keep_tr_pairs = tr_pair_mask
-
-            ev_counts = np.bincount(txt_ids[ev_pair_mask], minlength=len(uniq_texts))
-            ev_present = np.flatnonzero(ev_counts > 0).tolist()
-            if len(ev_present) > max_unique_texts:
-                ev_order = sorted(ev_present, key=lambda u: (-int(ev_counts[u]), uniq_texts[u]))
-                ev_keep_uid = np.zeros(len(uniq_texts), dtype=bool)
-                ev_keep_uid[ev_order[:max_unique_texts]] = True
-                keep_ev_pairs = ev_pair_mask & ev_keep_uid[txt_ids]
-            else:
-                keep_ev_pairs = ev_pair_mask
-
-            ok = keep_tr_pairs | keep_ev_pairs
-            if not ok.any():
+    # Only fitting has a frequency budget. Never discard a prediction pair
+    # based on other queries, even when training and scoring in one call.
+    if train_count is not None and len(uniq_texts) > max_unique_texts:
+        train = pos_arr < train_count
+        counts = np.bincount(txt_ids[train], minlength=len(uniq_texts))
+        present = np.flatnonzero(counts)
+        if len(present) > max_unique_texts:
+            order = np.argsort(-counts[present], kind="stable")  # ties by sorted text
+            keep = np.zeros(len(uniq_texts), dtype=bool)
+            keep[present[order[:max_unique_texts]]] = True
+            ok = ~train | keep[txt_ids]
+            if not (ok & train).any():
                 return {}, {"fitted": False}
             pos_arr = pos_arr[ok]
             age_arr = age_arr[ok]
             char_lens = char_lens[ok]
             word_cnts = word_cnts[ok]
-            txt_ids_kept = txt_ids[ok]
-            top_ids = np.unique(txt_ids_kept)
-            keep_lut = np.full(len(uniq_texts), -1, dtype=np.int64)
-            keep_lut[top_ids] = np.arange(len(top_ids), dtype=np.int64)
-            txt_ids = keep_lut[txt_ids_kept]
-            uniq_texts = [uniq_texts[i] for i in top_ids]
-        else:
-            counts = np.bincount(txt_ids, minlength=len(uniq_texts))
-            # Deterministic tie-break by text string
-            order_ids = sorted(range(len(uniq_texts)), key=lambda u: (-int(counts[u]), uniq_texts[u]))
-            top_ids = np.asarray(sorted(order_ids[:max_unique_texts]), dtype=np.int64)
-            keep_lut = np.full(len(uniq_texts), -1, dtype=np.int64)
-            keep_lut[top_ids] = np.arange(len(top_ids), dtype=np.int64)
-            mapped = keep_lut[txt_ids]
-            ok = mapped >= 0
-            if not ok.any():
-                return {}, {"fitted": False}
-            pos_arr = pos_arr[ok]
-            age_arr = age_arr[ok]
-            char_lens = char_lens[ok]
-            word_cnts = word_cnts[ok]
-            txt_ids = mapped[ok]
+            top_ids, txt_ids = np.unique(txt_ids[ok], return_inverse=True)
             uniq_texts = [uniq_texts[i] for i in top_ids]
 
     # Canonical pair ordering per example guarantees bit-reproducible pooling regardless of DuckDB threads
@@ -909,9 +874,9 @@ def _aggregate_embeddings_for_source(
     if backend == "tfidf":
         # Memory-safe sparse CSR TF-IDF path (zero dense .toarray() allocation!)
         if fitted_tfidf_state is None:
-            tr_mask_pairs = pos_arr < (train_count or n_examples)
+            tr_mask_pairs = pos_arr < (n_examples if train_count is None else train_count)
             tr_uids = sorted(set(txt_ids[tr_mask_pairs].tolist()))
-            tr_corpus = [uniq_texts[u] for u in tr_uids] if tr_uids else uniq_texts
+            tr_corpus = [uniq_texts[u] for u in tr_uids]
             if not tr_corpus:
                 return {}, {"fitted": False}
             tfidf_fit = TfidfVectorizer(
@@ -1107,6 +1072,7 @@ def build_text_features(
     encode_chunk_size: int = DEFAULT_ENCODE_CHUNK_SIZE,
     n_components: int = DEFAULT_TEXT_SVD_COMPONENTS,
     max_sources: int = DEFAULT_MAX_SOURCES,
+    filter_target_names: bool = True,
     max_cols_per_table: int = DEFAULT_MAX_COLS_PER_TABLE,
     min_mean_chars: float = 18.0,
     min_multiword_ratio: float = 0.25,
@@ -1122,7 +1088,10 @@ def build_text_features(
     seed: int = 0,
     encoder_cache: dict[str, Any] | None = None,
 ) -> TextBuildResult:
-    """Discover free-text sources, encode strictly pre-cutoff rows, and project with train-only SVD."""
+    """Discover text sources and fit SVD. The unique-text cap applies only to training.
+
+    Disable ``filter_target_names`` only when targets are isolated from feature tables.
+    """
     if int(encode_chunk_size) < 1:
         raise ValueError(f"encode_chunk_size must be >= 1, got {encode_chunk_size!r}")
     resolved_model = resolve_text_model_name(model_name)
@@ -1179,6 +1148,7 @@ def build_text_features(
         last_train_cutoff=last_train_cutoff,
         train_count=train_count,
         max_sources=max_sources,
+        filter_target_names=filter_target_names,
         max_cols_per_table=max_cols_per_table,
         min_mean_chars=min_mean_chars,
         min_multiword_ratio=min_multiword_ratio,
@@ -1446,5 +1416,7 @@ def apply_text_plan(
 
     data: dict[str, Any] = {"row_id": ex_keyed["row_id"].to_numpy()}
     for col in kept:
-        data[col] = feat_cols[col] if col in feat_cols else np.full(len(ex_keyed), np.nan, dtype=np.float32)
+        # A whole batch without text must match a missing row in a mixed batch.
+        missing = 0.0 if col.endswith("__has_text") else np.nan
+        data[col] = feat_cols[col] if col in feat_cols else np.full(len(ex_keyed), missing, dtype=np.float32)
     return pd.DataFrame(data)

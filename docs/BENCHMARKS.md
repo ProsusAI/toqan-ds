@@ -42,6 +42,12 @@ Each row is scored standalone against the 15 official RelArena `Models` baseline
 
 *Note on overlapping confidence intervals:* Per RelArena's paired bootstrap methodology, 95% confidence intervals reflect uncertainty across the 21 RelBench v1 tasks; readers should interpret point-estimate Elo differences alongside reported 95% CIs and per-task W–L counts.
 
+### `v0.1.1` Non-Transductive Replay (21 RelBench v1 Tasks)
+
+Re-running all 21 official RelBench v1 tasks on `toqan-ds v0.1.1` — replacing batch `pct_rank_*` with strictly inductive `< seed_time` `causal_peer_rank_*`, restricting the `max_unique_texts` cap to training rows, profiling all roles in symmetric static graphs, and using DuckDB 1.2-compatible arrow-lambda syntax — under the same `PriorLabs/relarena` (`seed=0`, `n_trials=0`) harness gives the following self-computed point-estimate Elo scores (confidence intervals overlap across entries; this is not an official leaderboard entry and is not verified or endorsed by Prior Labs):
+- **`toqan-ds-kumo` (`v0.1.1`, 21/21 tasks):** **`2063.2`** Models + Systems / **`2072.0`** Models-Only (self-computed point-estimate Elo).
+- **`toqan-ds-lightgbm` (`v0.1.1`, 21/21 tasks):** **`1858.8`** Models + Systems / **`1863.9`** Models-Only (self-computed point-estimate Elo).
+
 ---
 
 ## 2. Compute, Cold Featurization Runtime & Peak RAM (`< 60 GiB`)

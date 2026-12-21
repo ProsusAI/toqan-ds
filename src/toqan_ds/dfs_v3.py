@@ -12,8 +12,9 @@ Implements five general, domain-agnostic point-in-time primitives strictly enfor
   gaps (``median_gap_days``, ``recency_to_median_gap``, ``gap_acceleration``),
   single-pass temporal Shannon entropy (``month_entropy``, ``quarter_entropy``), and
   Gamma-Poisson / left-censoring-corrected activity rate features.
-- **P2**: Within-cutoff macro volume normalization (via exact ``ASOF`` cumulative streams)
-  and within-cutoff active ``PERCENT_RANK()`` features.
+- **P2**: Macro volume normalization and causal historical-database peer standing
+  (``causal_peer_rank_*`` via precomputed active-peer quantile streams strictly ``< seed_time``,
+  never using other prediction rows).
 - **P3**: Automatic 2-hop bipartite DuckDB message passing (``A <- Event -> B``) via
   precomputed ``ASOF`` cumulative profiles of sibling entities ``B`` (plus secondary
   2-hop timed tables ``B <- Event2`` attached through ``A``'s latest connected ``B``).
@@ -29,6 +30,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import math
 import os
 import re
 import tempfile
@@ -70,6 +72,13 @@ V3_PEER_MIN_UNIQUE = 2
 V3_PEER_MAX_UNIQUE = 2000
 V3_PEER_MIN_COVERAGE = 0.10
 V3_PEER_MIN_MEDIAN_GROUP_SIZE = 3
+V3_PEER_RANK_MIN_PEERS = 5
+V3_PEER_RANK_MAX_SAMPLED_ENTITIES = 20_000
+V3_PEER_RANK_TARGET_SAMPLED_ENTITIES = 18_000
+V3_PEER_RANK_TARGET_TICKS = 50
+V3_PEER_RANK_MAX_SMALL_TICK_DAYS = 90
+V3_PEER_RANK_MIN_WINDOW_DAYS = 30
+V3_PEER_RANK_MAX_WINDOW_DAYS = 365
 V3_CUTOFF_BATCH_SIZE = 16
 V3_MAX_BATCH_EXAMPLE_ROWS = 400_000
 V3_MAX_AGG_NUM_COLS_PER_STEP = 24
@@ -502,16 +511,15 @@ def _discover_static_graph_tables(
         ]
         if not ent_fks:
             continue
-        for role_idx, ent_fk in enumerate(ent_fks):
+        for ent_fk in ent_fks:
             other_fks = [
                 (fk, tgt) for fk, tgt in sorted(gspec.links.items())
                 if fk != ent_fk and fk in gframe.columns and tgt in snap.spec.tables
             ]
             other_fk, target_tbl = other_fks[0] if other_fks else (None, None)
             # Find up to 2 timed event tables on target_tbl for strictly pre-cutoff neighbor activity
-            # On very large symmetric multi-role graphs (>5M rows), attach neighbor events to role 0 only
             nb_events: list[dict[str, Any]] = []
-            if other_fk and target_tbl and not (role_idx > 0 and len(gframe) > 5_000_000):
+            if other_fk and target_tbl:
                 ev_scored: list[tuple[int, str, dict[str, Any]]] = []
                 for ename in sorted(snap.spec.feature_tables()):
                     espec = snap.spec.tables[ename]
@@ -633,6 +641,127 @@ def _discover_hop3_specs(
     return specs
 
 
+def _build_child_peer_standing_spec(
+    cframe: pd.DataFrame,
+    link: str,
+    time_col: str,
+    last_train_cutoff: pd.Timestamp | None,
+    rank_num_cols: list[str],
+    taus: list[int],
+) -> dict[str, Any] | None:
+    """Fit causal historical-DB peer-standing grid constants strictly on pre-cutoff training events."""
+    if len(cframe) < V3_PEER_RANK_MIN_PEERS or link not in cframe.columns or time_col not in cframe.columns:
+        return None
+    tser = _to_naive_timestamps(cframe[time_col])
+    mask = tser.notna().to_numpy(dtype=bool, na_value=False) & cframe[link].notna().to_numpy(dtype=bool, na_value=False)
+    if last_train_cutoff is not None:
+        cut_ts = pd.Timestamp(last_train_cutoff)
+        if cut_ts.tzinfo is not None:
+            cut_ts = cut_ts.tz_convert("UTC").tz_localize(None)
+        mask &= (tser < cut_ts).to_numpy(dtype=bool, na_value=False)
+    idx = np.flatnonzero(mask)
+    if len(idx) < V3_PEER_RANK_MIN_PEERS:
+        return None
+    ts_valid = tser.iloc[idx]
+    min_ts = pd.Timestamp(ts_valid.min())
+    max_ts = pd.Timestamp(ts_valid.max())
+    if pd.isna(min_ts) or pd.isna(max_ts):
+        return None
+    n_entities = int(len(pd.unique(cframe[link].to_numpy(copy=False)[idx])))
+    if n_entities < V3_PEER_RANK_MIN_PEERS:
+        return None
+    span_days = max(1.0, (max_ts - min_ts).total_seconds() / 86400.0)
+    active_window_days = int(
+        round(min(float(V3_PEER_RANK_MAX_WINDOW_DAYS), max(float(V3_PEER_RANK_MIN_WINDOW_DAYS), span_days / 4.0)))
+    )
+    if n_entities <= V3_PEER_RANK_MAX_SAMPLED_ENTITIES:
+        sample_stride = 1
+        tick_step_days = max(
+            1,
+            min(V3_PEER_RANK_MAX_SMALL_TICK_DAYS, int(math.ceil(span_days / float(V3_PEER_RANK_TARGET_TICKS)))),
+        )
+    else:
+        # <= 20_000 uses stride 1 (exact all-entity quantiles); > 20_000 switches to
+        # max(2, round(n / 18_000)) (~10k-18k deterministic hash sample) to bound peak
+        # DuckDB scan work. Keep threshold and stride math unchanged for reproducibility.
+        sample_stride = max(2, int(round(float(n_entities) / float(V3_PEER_RANK_TARGET_SAMPLED_ENTITIES))))
+        tick_step_days = max(1, int(math.ceil(span_days / float(V3_PEER_RANK_TARGET_TICKS))))
+    return {
+        "anchor_ts": min_ts.strftime("%Y-%m-%d %H:%M:%S.%f"),
+        "tick_step_days": int(tick_step_days),
+        "active_window_days": int(active_window_days),
+        "sample_stride": int(sample_stride),
+        "rank_num_cols": list(rank_num_cols[:2]),
+        "has_decay_short": 7 in taus,
+        "has_decay_med": 30 in taus,
+        "tau_long": int(taus[-1]),
+    }
+
+
+def _peer_rank_metric_tags(ps: dict[str, Any]) -> list[str]:
+    tags = ["lc", "dsl"]
+    if ps.get("has_decay_short"):
+        tags.append("d7")
+    if ps.get("has_decay_med"):
+        tags.append("d30")
+    for j in range(len(ps.get("rank_num_cols", ()))):
+        tags.append(f"sum_{j}")
+        tags.append(f"dm_{j}")
+    return tags
+
+
+def _sql_piecewise_quantile_rank(
+    v_expr: str,
+    pr_alias: str,
+    metric_tag: str,
+    *,
+    reverse: bool = False,
+    null_val: str = "NULL",
+) -> str:
+    """Smooth piecewise-linear quantile rank in [0, 1] against historical peer knots (q10..q90)."""
+    q10 = f"{pr_alias}.q10_{metric_tag}"
+    q25 = f"{pr_alias}.q25_{metric_tag}"
+    q50 = f"{pr_alias}.q50_{metric_tag}"
+    q75 = f"{pr_alias}.q75_{metric_tag}"
+    q90 = f"{pr_alias}.q90_{metric_tag}"
+    if reverse:
+        u = f"(-CAST(({v_expr}) AS DOUBLE))"
+        a1, a2, a3, a4, a5 = f"(-{q90})", f"(-{q75})", f"(-{q50})", f"(-{q25})", f"(-{q10})"
+    else:
+        u = f"CAST(({v_expr}) AS DOUBLE)"
+        a1, a2, a3, a4, a5 = q10, q25, q50, q75, q90
+    step_lo = f"GREATEST({a2} - {a1}, ({a5} - {a1}) * 0.25, 1e-9)"
+    step_hi = f"GREATEST({a5} - {a4}, ({a5} - {a1}) * 0.25, 1e-9)"
+    lower_bound = (
+        f"(CASE "
+        f"WHEN {u} <= {a1} THEN 0.10 "
+        f"WHEN {u} <= {a2} THEN 0.10 + 0.15 * ({u} - {a1}) / NULLIF({a2} - {a1}, 0.0) "
+        f"WHEN {u} <= {a3} THEN 0.25 + 0.25 * ({u} - {a2}) / NULLIF({a3} - {a2}, 0.0) "
+        f"WHEN {u} <= {a4} THEN 0.50 + 0.25 * ({u} - {a3}) / NULLIF({a4} - {a3}, 0.0) "
+        f"ELSE 0.75 + 0.15 * ({u} - {a4}) / NULLIF({a5} - {a4}, 0.0) "
+        f"END)"
+    )
+    upper_bound = (
+        f"(CASE "
+        f"WHEN {u} >= {a5} THEN 0.90 "
+        f"WHEN {u} >= {a4} THEN 0.75 + 0.15 * ({u} - {a4}) / NULLIF({a5} - {a4}, 0.0) "
+        f"WHEN {u} >= {a3} THEN 0.50 + 0.25 * ({u} - {a3}) / NULLIF({a4} - {a3}, 0.0) "
+        f"WHEN {u} >= {a2} THEN 0.25 + 0.25 * ({u} - {a2}) / NULLIF({a3} - {a2}, 0.0) "
+        f"ELSE 0.10 + 0.15 * ({u} - {a1}) / NULLIF({a2} - {a1}, 0.0) "
+        f"END)"
+    )
+    return (
+        f"(CASE "
+        f"WHEN {a3} IS NULL THEN NULL "
+        f"WHEN ({v_expr}) IS NULL THEN {null_val} "
+        f"WHEN {a5} <= {a1} THEN (CASE WHEN {u} < {a1} THEN 0.0 WHEN {u} > {a5} THEN 1.0 ELSE 0.5 END) "
+        f"WHEN {u} < {a1} THEN 0.10 / (1.0 + ({a1} - {u}) / {step_lo}) "
+        f"WHEN {u} > {a5} THEN 1.0 - 0.10 / (1.0 + ({u} - {a5}) / {step_hi}) "
+        f"ELSE 0.5 * ({lower_bound} + {upper_bound}) "
+        f"END)"
+    )
+
+
 def _materialize_asof_streams(
     con: duckdb.DuckDBPyConnection,
     plan: dict[str, Any],
@@ -665,6 +794,194 @@ def _materialize_asof_streams(
                 f")"
             )
             created.append(macro_tbl)
+
+        # P2: strictly causal historical-database active-peer quantile stream (< seed_time)
+        ps = child.get("peer_standing")
+        peer_rank_tbl = f"__peer_rank_stream_{idx}"
+        if ps and _want(peer_rank_tbl):
+            link = child["link"]
+            anchor_lit = f"TIMESTAMP '{ps['anchor_ts']}'"
+            step_days = max(1, int(ps["tick_step_days"]))
+            step_us = step_days * 86_400_000_000
+            active_w = max(1, int(ps["active_window_days"]))
+            stride = max(1, int(ps.get("sample_stride", 1)))
+            rank_nums: list[str] = list(ps.get("rank_num_cols", ()))
+            has_d7 = bool(ps.get("has_decay_short", False))
+            has_d30 = bool(ps.get("has_decay_med", False))
+            tau_long = max(1, int(ps.get("tau_long", 120)))
+
+            hash_filter = f"\n    AND (hash({_quote(link)}) % {stride}) = 0" if stride > 1 else ""
+            raw_num_cols = [
+                f"TRY_CAST({_quote(col)} AS DOUBLE) AS nv_{j}"
+                for j, col in enumerate(rank_nums)
+            ]
+            raw_extra = (",\n    " + ",\n    ".join(raw_num_cols)) if raw_num_cols else ""
+
+            local_age_days = (
+                f"(CAST(b * {step_us} - (epoch_us(ts) - epoch_us({anchor_lit})) AS DOUBLE) / 86400000000.0)"
+            )
+            bkt_aggs = [
+                "count(*) AS b_cnt",
+                "max(ts) AS b_max_ts",
+            ]
+            cum_cols = [
+                "sum(b_cnt) OVER (PARTITION BY ek ORDER BY b) AS cum_cnt",
+            ]
+            dec_aggs: list[str] = []
+            state_cols = [
+                "ap.tk AS tk",
+                "CAST(bc.cum_cnt AS DOUBLE) AS m_lc",
+                "(epoch_us(ap.tk) - epoch_us(bc.b_max_ts)) / 86400000000.0 AS m_dsl",
+            ]
+            if has_d7:
+                bkt_aggs.append(f"sum(exp(-{local_age_days} / 7.0)) AS b_d7")
+                dec_aggs.append(
+                    f"sum(b.b_d7 * exp(-CAST((ap.k - b.b) * {step_days} AS DOUBLE) / 7.0)) AS m_d7"
+                )
+                state_cols.append("da.m_d7 AS m_d7")
+            if has_d30:
+                bkt_aggs.append(f"sum(exp(-{local_age_days} / 30.0)) AS b_d30")
+                dec_aggs.append(
+                    f"sum(b.b_d30 * exp(-CAST((ap.k - b.b) * {step_days} AS DOUBLE) / 30.0)) AS m_d30"
+                )
+                state_cols.append("da.m_d30 AS m_d30")
+            for j in range(len(rank_nums)):
+                w_long = f"exp(-{local_age_days} / {float(tau_long)})"
+                bkt_aggs.append(f"sum(nv_{j}) AS b_sv_{j}")
+                bkt_aggs.append(f"sum(nv_{j} * {w_long}) AS b_dsum_{j}")
+                bkt_aggs.append(f"sum(CASE WHEN nv_{j} IS NOT NULL THEN {w_long} END) AS b_dw_{j}")
+                cum_cols.append(f"sum(b_sv_{j}) OVER (PARTITION BY ek ORDER BY b) AS cum_sv_{j}")
+                lag_w = f"exp(-CAST((ap.k - b.b) * {step_days} AS DOUBLE) / {float(tau_long)})"
+                dec_aggs.append(
+                    f"(sum(b.b_dsum_{j} * {lag_w}) / nullif(sum(b.b_dw_{j} * {lag_w}), 0.0)) AS m_dm_{j}"
+                )
+                state_cols.append(f"bc.cum_sv_{j} AS m_sum_{j}")
+                state_cols.append(f"da.m_dm_{j} AS m_dm_{j}")
+
+            metric_tags = _peer_rank_metric_tags(ps)
+            q_aggs = [
+                f"quantile_cont(m_{tag}, [0.10, 0.25, 0.50, 0.75, 0.90]) AS qs_{tag}"
+                for tag in metric_tags
+            ]
+            q_unpack: list[str] = []
+            for tag in metric_tags:
+                for q_i, q_lbl in enumerate(("q10", "q25", "q50", "q75", "q90"), start=1):
+                    q_unpack.append(f"CAST(qs_{tag}[{q_i}] AS DOUBLE) AS {q_lbl}_{tag}")
+
+            max_tau = tau_long if rank_nums else (30 if has_d30 else 7)
+            max_bkt_lag = max(
+                int(math.ceil(float(active_w) / float(step_days))),
+                int(math.ceil(16.0 * float(max_tau) / float(step_days))),
+            ) + 1
+
+            dec_cte = ""
+            dec_join = ""
+            if dec_aggs:
+                dec_cte = (
+                    ",\ndec_agg AS (\n"
+                    "  SELECT\n"
+                    "    ap.k,\n"
+                    "    ap.ek,\n    "
+                    + ",\n    ".join(dec_aggs)
+                    + "\n  FROM active_pairs ap\n"
+                    "  JOIN bkt b\n"
+                    "    ON b.ek = ap.ek\n"
+                    "   AND b.b <= ap.k\n"
+                    f"   AND b.b >= ap.k - {max_bkt_lag}\n"
+                    "  GROUP BY ap.k, ap.ek\n"
+                    ")"
+                )
+                dec_join = "\n  LEFT JOIN dec_agg da ON da.k = ap.k AND da.ek = ap.ek"
+
+            ts_cast = f"CAST({_quote(tcol)} AS TIMESTAMP)"
+            diff_us_expr = f"(epoch_us({ts_cast}) - epoch_us({anchor_lit}))"
+            b_idx_expr = (
+                f"CASE WHEN {diff_us_expr} <= 0 THEN CAST(1 AS BIGINT) "
+                f"ELSE (({diff_us_expr} + {step_us} - 1) // {step_us}) END"
+            )
+            con.execute(
+                f"CREATE OR REPLACE TEMP TABLE {peer_rank_tbl} AS\n"
+                "WITH bkt AS (\n"
+                "  SELECT\n"
+                "    ek,\n"
+                "    b,\n    "
+                + ",\n    ".join(bkt_aggs)
+                + "\n  FROM (\n"
+                "    SELECT\n"
+                f"      {_quote(link)} AS ek,\n"
+                f"      {ts_cast} AS ts,\n"
+                f"      {b_idx_expr} AS b"
+                f"{raw_extra}\n"
+                f"    FROM {_quote(cname)}\n"
+                f"    WHERE {_quote(link)} IS NOT NULL\n"
+                f"      AND {_quote(tcol)} IS NOT NULL\n"
+                f"      AND {ts_cast} < {ts_lit}"
+                f"{hash_filter}\n"
+                "  ) raw\n"
+                "  GROUP BY ek, b\n"
+                "),\n"
+                "bkt_cum AS (\n"
+                "  SELECT\n"
+                "    ek,\n"
+                "    b,\n"
+                "    b_max_ts,\n    "
+                + ",\n    ".join(cum_cols)
+                + "\n  FROM bkt\n"
+                "),\n"
+                "ticks AS (\n"
+                "  SELECT\n"
+                "    CAST(i AS BIGINT) AS k,\n"
+                f"    ({anchor_lit} + CAST(i * {step_days} AS BIGINT) * INTERVAL 1 DAY) AS tk\n"
+                "  FROM range(\n"
+                "    1,\n"
+                "    CAST(\n"
+                "      CASE\n"
+                "        WHEN (SELECT max(b_max_ts) FROM bkt) IS NULL THEN 0\n"
+                "        ELSE greatest(\n"
+                "          0,\n"
+                f"          (epoch_us(LEAST({ts_lit}, (SELECT max(b_max_ts) FROM bkt) + INTERVAL {active_w + step_days} DAYS))\n"
+                f"           - epoch_us({anchor_lit})) // {step_us} + 2\n"
+                "        )\n"
+                "      END AS BIGINT\n"
+                "    )\n"
+                "  ) r(i)\n"
+                f"  WHERE ({anchor_lit} + CAST(i * {step_days} AS BIGINT) * INTERVAL 1 DAY) < {ts_lit}\n"
+                "),\n"
+                "active_pairs AS (\n"
+                "  SELECT\n"
+                "    t.k,\n"
+                "    t.tk,\n"
+                "    b.ek,\n"
+                "    max(b.b) AS last_b\n"
+                "  FROM bkt b\n"
+                "  JOIN ticks t\n"
+                "    ON t.k >= b.b\n"
+                f"   AND t.tk < b.b_max_ts + INTERVAL {active_w} DAYS\n"
+                "  GROUP BY t.k, t.tk, b.ek\n"
+                ")"
+                f"{dec_cte},\n"
+                "ent_state AS (\n"
+                "  SELECT\n    "
+                + ",\n    ".join(state_cols)
+                + "\n  FROM active_pairs ap\n"
+                "  JOIN bkt_cum bc ON bc.ek = ap.ek AND bc.b = ap.last_b"
+                f"{dec_join}\n"
+                "),\n"
+                "tick_q AS (\n"
+                "  SELECT\n"
+                "    tk,\n    "
+                + ",\n    ".join(q_aggs)
+                + "\n  FROM ent_state\n"
+                "  GROUP BY tk\n"
+                f"  HAVING count(*) >= {V3_PEER_RANK_MIN_PEERS}\n"
+                ")\n"
+                "SELECT\n"
+                "  tk,\n  "
+                + ",\n  ".join(q_unpack)
+                + "\nFROM tick_q\n"
+                "ORDER BY tk"
+            )
+            created.append(peer_rank_tbl)
 
         # P3: bipartite sibling B cumulative streams (+ secondary E2 streams)
         bp_nums: list[str] = list(child.get("bp_num_cols", ()))
@@ -1042,6 +1359,25 @@ def _compile_dfs_v3_steps(
         ))
         joins.append((m_cte, f"LEFT JOIN {m_cte} ON {m_cte}.seed_time = ex.seed_time"))
 
+        # P2: per-cutoff causal historical-DB active-peer quantiles via precomputed ASOF stream
+        ps = child.get("peer_standing")
+        pr_cte = f"pr{idx}"
+        if ps:
+            pr_q_cols = [
+                f"pr.{q_lbl}_{tag}"
+                for tag in _peer_rank_metric_tags(ps)
+                for q_lbl in ("q10", "q25", "q50", "q75", "q90")
+            ]
+            steps.append((
+                pr_cte,
+                "SELECT\n"
+                "  s.seed_time,\n  "
+                + ",\n  ".join(pr_q_cols)
+                + "\nFROM seeds s\n"
+                f"ASOF LEFT JOIN __peer_rank_stream_{idx} pr ON s.seed_time > pr.tk",
+            ))
+            joins.append((pr_cte, f"LEFT JOIN {pr_cte} ON {pr_cte}.seed_time = ex.seed_time"))
+
         # Main single-pass aggregation CTE a{idx}
         agg_cols: list[str] = [
             f"count(*) AS {_quote(f'{p}life_count')}",
@@ -1226,10 +1562,7 @@ def _compile_dfs_v3_steps(
         dsl_expr = f"a{idx}.{_quote(f'{p}days_since_last')}"
         dsf_expr = f"a{idx}.{_quote(f'{p}days_since_first')}"
         span_expr = f"a{idx}.{_quote(f'{p}active_span_days')}"
-        child_rank_exprs: list[tuple[str, str, str]] = []  # (out_col, raw_expr, order_dir)
-
-        if _add_select(f"{p}life_count", life_cnt_expr):
-            child_rank_exprs.append((f"{p}pct_rank_life_count", life_cnt_expr, "ASC"))
+        _add_select(f"{p}life_count", life_cnt_expr)
         _add_select(
             f"{p}life_active_days",
             f"CAST(coalesce(a{idx}.{_quote(f'{p}life_active_days')}, 0) AS DOUBLE)",
@@ -1241,7 +1574,16 @@ def _compile_dfs_v3_steps(
             (f"{p}active_span_days", span_expr),
         ):
             _add_select(nm, expr)
-        child_rank_exprs.append((f"{p}pct_rank_recency", dsl_expr, "DESC NULLS FIRST"))
+
+        if ps:
+            _add_select(
+                f"{p}causal_peer_rank_life_count",
+                _sql_piecewise_quantile_rank(life_cnt_expr, pr_cte, "lc"),
+            )
+            _add_select(
+                f"{p}causal_peer_rank_recency",
+                _sql_piecewise_quantile_rank(dsl_expr, pr_cte, "dsl", reverse=True, null_val="0.0"),
+            )
 
         # Exact k-th-last recencies (P1)
         top5 = f"a{idx}.__top5_age"
@@ -1255,7 +1597,7 @@ def _compile_dfs_v3_steps(
         dtop = f"a{idx}.__dtop_age"
         med_gap_expr = (
             f"CASE WHEN len({dtop}) >= 2 THEN "
-            f"list_median(list_transform(range(1, len({dtop})), lambda i: {dtop}[i + 1] - {dtop}[i])) END"
+            f"list_median(list_transform(range(1, len({dtop})), i -> {dtop}[i + 1] - {dtop}[i])) END"
         )
         last_gap_expr = f"CASE WHEN len({dtop}) >= 2 THEN ({dtop}[2] - {dtop}[1]) END"
         older_gap_expr = (
@@ -1291,10 +1633,17 @@ def _compile_dfs_v3_steps(
                 f"{p}decay_ratio_t7_t120",
                 f"({decay_exprs[7]} + 0.1) / ({decay_exprs[120]} + 0.1)",
             )
-        if 7 in decay_exprs:
-            child_rank_exprs.append((f"{p}pct_rank_decay_short", decay_exprs[7], "ASC"))
-        if 30 in decay_exprs:
-            child_rank_exprs.append((f"{p}pct_rank_decay_med", decay_exprs[30], "ASC"))
+        if ps:
+            if ps.get("has_decay_short") and 7 in decay_exprs:
+                _add_select(
+                    f"{p}causal_peer_rank_decay_short",
+                    _sql_piecewise_quantile_rank(decay_exprs[7], pr_cte, "d7"),
+                )
+            if ps.get("has_decay_med") and 30 in decay_exprs:
+                _add_select(
+                    f"{p}causal_peer_rank_decay_med",
+                    _sql_piecewise_quantile_rank(decay_exprs[30], pr_cte, "d30"),
+                )
 
         # P1: temporal Shannon entropy (month_entropy & quarter_entropy)
         m_terms = []
@@ -1407,6 +1756,9 @@ def _compile_dfs_v3_steps(
             _add_select(f"{p}yoy_growth_28d", f"({c28_expr} + 0.5) / ({yoy28} + 0.5)")
 
         # Numeric selections + exponentially weighted means
+        ps_num_idx: dict[str, int] = (
+            {c: j for j, c in enumerate(ps.get("rank_num_cols", ()))} if ps else {}
+        )
         for n_i, col in enumerate(num_cols):
             num_alias = (
                 f"a{idx}_n{n_i // V3_MAX_AGG_NUM_COLS_PER_STEP}"
@@ -1415,9 +1767,12 @@ def _compile_dfs_v3_steps(
             )
             life_sum_nm = f"{p}sum_{col}_life"
             life_sum_e = f"CASE WHEN {life_cnt_expr} = 0 THEN 0.0 ELSE {num_alias}.{_quote(life_sum_nm)} END"
-            if _add_select(life_sum_nm, life_sum_e):
-                if n_i < 2:
-                    child_rank_exprs.append((f"{p}pct_rank_sum_{col}_life", life_sum_e, "ASC"))
+            _add_select(life_sum_nm, life_sum_e)
+            if col in ps_num_idx:
+                _add_select(
+                    f"{p}causal_peer_rank_sum_{col}_life",
+                    _sql_piecewise_quantile_rank(life_sum_e, pr_cte, f"sum_{ps_num_idx[col]}"),
+                )
             for suffix in ("mean", "min", "max", "std"):
                 nm = f"{p}{suffix}_{col}_life"
                 _add_select(nm, f"{num_alias}.{_quote(nm)}")
@@ -1432,11 +1787,13 @@ def _compile_dfs_v3_steps(
                 dsum_raw = f"{num_alias}.{_quote(f'__dsum_{col}_t{dt}')}"
                 dw_raw = f"{num_alias}.{_quote(f'__dw_{col}_t{dt}')}"
                 _add_select(ds_nm, f"CASE WHEN {life_cnt_expr} = 0 THEN 0.0 ELSE {dsum_raw} END")
-                if _add_select(dm_nm, f"({dsum_raw} / nullif({dw_raw}, 0.0))"):
-                    if dt == tau_long and n_i < 2:
-                        child_rank_exprs.append(
-                            (f"{p}pct_rank_decay_mean_{col}", f"({dsum_raw} / nullif({dw_raw}, 0.0))", "ASC")
-                        )
+                dm_e = f"({dsum_raw} / nullif({dw_raw}, 0.0))"
+                _add_select(dm_nm, dm_e)
+                if dt == tau_long and col in ps_num_idx:
+                    _add_select(
+                        f"{p}causal_peer_rank_decay_mean_{col}",
+                        _sql_piecewise_quantile_rank(dm_e, pr_cte, f"dm_{ps_num_idx[col]}"),
+                    )
 
             dsum_s = f"{num_alias}.{_quote(f'__dsum_{col}_t{tau_short}')}"
             dw_s = f"{num_alias}.{_quote(f'__dw_{col}_t{tau_short}')}"
@@ -1512,36 +1869,6 @@ def _compile_dfs_v3_steps(
                 _add_select(f"{ep}cnt_28d", ec28_e)
                 _add_select(f"{ep}share_28d", f"{ec28_e} / nullif({c28_expr}, 0.0)")
                 _add_select(f"{ep}dsl", edsl_e)
-
-        # Narrow within-cutoff PERCENT_RANK() CTE over ONLY scalar rank keys (avoids sorting 180 wide columns)
-        rk_cols: list[str] = []
-        rk_names: list[str] = []
-        for rank_nm, src_expr, order_dir in child_rank_exprs:
-            if _register_name(rank_nm):
-                if keep_columns is None or rank_nm in keep_columns:
-                    rk_cols.append(
-                        f"PERCENT_RANK() OVER (PARTITION BY ex.seed_time "
-                        f"ORDER BY ROUND(CAST({src_expr} AS DOUBLE), 6) {order_dir}) AS {_quote(rank_nm)}"
-                    )
-                    rk_names.append(rank_nm)
-        if rk_cols:
-            rk_cte = f"rk{idx}"
-            rk_extra_join = (
-                f"\nLEFT JOIN a{idx}_n0 ON a{idx}_n0.row_id = ex.row_id"
-                if chunk_numeric_aggs
-                else ""
-            )
-            steps.append((
-                rk_cte,
-                "SELECT ex.row_id AS row_id,\n  "
-                + ",\n  ".join(rk_cols)
-                + f"\nFROM ex\n"
-                f"LEFT JOIN a{idx} ON a{idx}.row_id = ex.row_id"
-                + rk_extra_join,
-            ))
-            joins.append((rk_cte, f"LEFT JOIN {rk_cte} ON {rk_cte}.row_id = ex.row_id"))
-            for rnm in rk_names:
-                select_specs.append((rnm, f"{rk_cte}.{_quote(rnm)}", True))
 
         # --- P3: Automatic 2-Hop Bipartite DuckDB Message Passing (A <- Event -> B) ---
         vel_ratio_scale = float(short_w) / float(max(pop_w, 1))
@@ -2455,7 +2782,7 @@ def _v3_feature_family(col: str) -> str:
         if "last_b_" in tail or tail.startswith(("b_", "mean_b_", "std_b_", "max_b_")):
             return "p3_bipartite"
         return "p3_d2_parent"
-    if tail.startswith("pct_rank_"):
+    if tail.startswith("causal_peer_rank_"):
         return "p2_rank"
     if tail.startswith(("norm_", "left_censor_")):
         return "p2_macro"
@@ -2527,7 +2854,7 @@ def _v3_feature_priority_tier(col: str) -> int:
         "decay_ratio_",
         "decay_mean_",
         "decay_sum_",
-        "pct_rank_",
+        "causal_peer_rank_",
         "norm_life_",
         "norm_count_28d",
         "vel_ratio_",
@@ -2556,7 +2883,7 @@ def _v3_corr_rank(col: str) -> tuple[int, int, str]:
     subrank = 50
     if tail in ("days_since_last", "life_count", "gp_rate_posterior", "gp_survival_prob"):
         subrank = 0
-    elif tail.startswith(("decay_cnt_", "decay_mean_", "pct_rank_", "last_b_", "e2_")):
+    elif tail.startswith(("decay_cnt_", "decay_mean_", "causal_peer_rank_", "last_b_", "e2_")):
         subrank = 5
     elif tail in ("days_since_last_2", "median_gap_days", "recency_to_median_gap", "gap_acceleration"):
         subrank = 10
@@ -2882,6 +3209,16 @@ def build_dfs_v3_features(
             if len(parents_plan) >= V3_MAX_SIBLING_FKS:
                 break
 
+        rank_num_cols = sorted(num_cands)[:2]
+        peer_standing = _build_child_peer_standing_spec(
+            cframe,
+            link,
+            tspec.time,
+            last_train_cutoff,
+            rank_num_cols,
+            decay_taus,
+        )
+
         children_plan.append({
             "table": cname,
             "link": link,
@@ -2891,6 +3228,7 @@ def build_dfs_v3_features(
             "bp_num_cols": bp_num_cols,
             "mnar_num_cols": mnar_num_cols,
             "enum_cols": enum_cols,
+            "peer_standing": peer_standing,
             "enable_e2_all": (
                 len(snap.frames[cname]) <= V3_MAX_3HOP_BRIDGE_ROWS
                 and int(train_count) <= 500_000

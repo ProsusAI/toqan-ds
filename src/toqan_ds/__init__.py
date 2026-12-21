@@ -74,7 +74,7 @@ from .text_features import (
 from .verify import LeakageCheckResult, LeakageError, blocking, run_agent_gates, verify_no_future_leakage
 from .world import Snapshot, SnapshotSpec, TableSpec, TaskSpec, infer_snapshot_spec, open_world
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "AnthropicClient",

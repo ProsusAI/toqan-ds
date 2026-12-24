@@ -34,6 +34,7 @@ import math
 import os
 import re
 import tempfile
+from collections import Counter
 from typing import Any
 
 import duckdb
@@ -1379,6 +1380,8 @@ def _compile_dfs_v3_steps(
 
     def _register_name(name: str) -> str | None:
         if name in used_out or not SAFE_COL_RE.match(name):
+            if name in used_out and name not in existing_names:
+                log.warning("DFS v3 dropped a second feature named %r", name)
             return None
         used_out.add(name)
         return name
@@ -1444,7 +1447,7 @@ def _compile_dfs_v3_steps(
             )
 
     # Map primary child table -> its alias & count_28d / vel_ratio_28d expressions for P4 peer context
-    child_alias_info: dict[str, dict[str, str]] = {}
+    child_alias_info: dict[tuple[str, str], dict[str, str]] = {}
     child_table_counts: dict[str, int] = {}
     for ch in children:
         child_table_counts[ch["table"]] = child_table_counts.get(ch["table"], 0) + 1
@@ -1873,7 +1876,7 @@ def _compile_dfs_v3_steps(
             if 28 in counted
             else life_cnt_expr
         )
-        child_alias_info[cname] = {
+        child_alias_info[(cname, link)] = {
             "count_28d": c28_expr,
             "vel_ratio_28d": vel_ratio_28_expr or f"({c28_expr} + 0.5)",
         }
@@ -2018,6 +2021,7 @@ def _compile_dfs_v3_steps(
 
         # --- P3: Automatic 2-Hop Bipartite DuckDB Message Passing (A <- Event -> B) ---
         vel_ratio_scale = float(short_w) / float(max(pop_w, 1))
+        parent_table_counts = Counter(pinfo["table"] for pinfo in child.get("parents", ()))
         for p_idx, pinfo in enumerate(child.get("parents", ())):
             other_link = pinfo["link"]
             pname = pinfo["table"]
@@ -2025,7 +2029,8 @@ def _compile_dfs_v3_steps(
             ptime = pinfo.get("time")
             pnums: list[str] = list(pinfo.get("numbers", ()))
             pcats: list[str] = list(pinfo.get("categories", ()))
-            q = f"{p}{pname}__"
+            # Two FKs to one parent need the FK in the name, or the second is dropped
+            q = f"{p}{other_link}__{pname}__" if parent_table_counts[pname] > 1 else f"{p}{pname}__"
             stream_tbl = f"__bp_stream_{idx}_{p_idx}"
 
             # 1) O(|ex|) lookup on A's latest connected B (last_B)
@@ -2323,6 +2328,9 @@ def _compile_dfs_v3_steps(
                     select_specs.append((alias_name, outer_expr, is_num))
 
     # --- P3-3hop: Bridge-Sibling Historical Target Profiles (A <- Bridge -> B <- Bridge -> A' <- TargetE) ---
+    hop3_name_counts = Counter(
+        (h["bridge_table"], h["parent_table"], h["target_table"]) for h in hop3_specs
+    )
     for h_idx, hspec in enumerate(hop3_specs):
         c_idx = int(hspec["child_idx"])
         p_idx = int(hspec["parent_idx"])
@@ -2372,6 +2380,12 @@ def _compile_dfs_v3_steps(
         ))
         joins.append((h3a, f"LEFT JOIN {h3a} ON {h3a}.row_id = ex.row_id"))
         hq = f"h3__{b_tbl}__{p_tbl}__{t_tbl}__"
+        if hop3_name_counts[(b_tbl, p_tbl, t_tbl)] > 1:
+            # Same three tables joined through different FKs: name every FK on the path
+            hq = (
+                f"h3__{b_tbl}__{hspec['bridge_link']}__{hspec['other_link']}__{p_tbl}"
+                f"__{t_tbl}__{hspec['target_link']}__"
+            )
         for col_a, suf in (
             ("avg_rate_cnt", "mean_per_parent_cnt"),
             ("max_rate_cnt", "max_per_parent_cnt"),
@@ -2501,10 +2515,11 @@ def _compile_dfs_v3_steps(
                         _add_select(f"{ep}{suf}", f"{sga}.{col_a}")
 
     # --- P4: Strictly Pre-Cutoff Peer/Cohort Context ---
+    cohort_col_counts = Counter(coh["column"] for coh in peer_cohorts)
     for c_idx, coh in enumerate(peer_cohorts):
         col = coh["column"]
         ctbl = coh["child_table"]
-        c_info = child_alias_info.get(ctbl)
+        c_info = child_alias_info.get((ctbl, coh["child_link"]))
         if not c_info:
             continue
         pc_cte = f"pc{c_idx}"
@@ -2525,7 +2540,7 @@ def _compile_dfs_v3_steps(
             f"WHERE pm.grp IS NOT NULL",
         ))
         joins.append((pc_cte, f"LEFT JOIN {pc_cte} ON {pc_cte}.row_id = ex.row_id"))
-        pq = f"peer__{col}__"
+        pq = f"peer__{coh['lookup_table']}__{col}__" if cohort_col_counts[col] > 1 else f"peer__{col}__"
         ent_c28 = c_info["count_28d"]
         ent_vel28 = c_info["vel_ratio_28d"]
         for nm, expr in (

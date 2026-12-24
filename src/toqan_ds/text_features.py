@@ -557,6 +557,30 @@ def _concat_table_text(
     return pd.Series(joined, index=df.index, dtype="object")
 
 
+def _text_source_prefix(name: str) -> str:
+    """Return the output-column prefix owned by one text source."""
+    return f"txt__{name}__"
+
+
+def _require_unique_text_sources(sources: list[dict[str, Any]]) -> None:
+    """Raise if two text sources would write the same output columns."""
+    seen: dict[str, dict[str, Any]] = {}
+    for src in sources:
+        prefix = _text_source_prefix(str(src["name"]))
+        if prefix in seen:
+            raise ValueError(
+                f"Text sources share the name {src['name']!r} (feature prefix {prefix!r}): "
+                f"{_describe_text_source(seen[prefix])} and {_describe_text_source(src)}. "
+                "Fitted and replayed values would come from different links; rebuild the plan."
+            )
+        seen[prefix] = src
+
+
+def _describe_text_source(src: dict[str, Any]) -> str:
+    keys = ("kind", "table", "link", "child_table", "child_link", "parent_link", "parent_table")
+    return "(" + ", ".join(f"{k}={src[k]}" for k in keys if src.get(k) is not None) + ")"
+
+
 def _discover_text_sources(
     snap: Snapshot,
     *,
@@ -662,9 +686,8 @@ def _discover_text_sources(
                 seen_keys.add(("child", cname, link))
 
             # 2-hop parent-of-child text (e.g., conditions_studies -> conditions.mesh_term)
-            for other_link, pname in sorted(tspec.links.items()):
-                if other_link == link:
-                    continue
+            other_links = [(fk, tgt) for fk, tgt in sorted(tspec.links.items()) if fk != link]
+            for other_link, pname in other_links:
                 pspec = snap.spec.tables[pname]
                 if not pspec.key or pspec.key not in snap.frames[pname].columns:
                     continue
@@ -680,10 +703,17 @@ def _discover_text_sources(
                     max_cols=max_cols_per_table,
                     filter_target_names=filter_target_names,
                 )
-                if p_tcols_scored and ("parent", cname, link, pname) not in seen_keys:
+                if p_tcols_scored and ("parent", cname, link, other_link, pname) not in seen_keys:
+                    # Name the links only when the table pair alone is ambiguous
+                    name_parts = [str(cname)]
+                    if len(matched_links) > 1:
+                        name_parts.append(str(link))
+                    if sum(tgt == pname for _, tgt in other_links) > 1:
+                        name_parts.append(str(other_link))
+                    name_parts.append(str(pname))
                     sources.append({
                         "kind": "parent",
-                        "name": f"{cname}__{pname}",
+                        "name": "__".join(name_parts),
                         "child_table": str(cname),
                         "child_link": str(link),
                         "child_time": str(tspec.time),
@@ -696,8 +726,9 @@ def _discover_text_sources(
                         "hop": 2,
                         "text_score": float(sum(sc for _, sc in p_tcols_scored)),
                     })
-                    seen_keys.add(("parent", cname, link, pname))
+                    seen_keys.add(("parent", cname, link, other_link, pname))
 
+    _require_unique_text_sources(sources)
     sources.sort(key=lambda s: (s["hop"], -round(s["text_score"], 4), s["name"]))
     return sources[:max_sources]
 
@@ -1398,11 +1429,13 @@ def build_text_features(
         )
         if not state.get("fitted"):
             continue
-        prefix = f"txt__{src['name']}__"
+        prefix = _text_source_prefix(str(src["name"]))
         added_names: list[str] = []
         for suffix, arr in cols_dict.items():
             cname = f"{prefix}{suffix}"
-            if _SAFE_COL_RE.match(cname) and cname not in feat_cols:
+            if cname in feat_cols:
+                raise ValueError(f"Duplicate text feature column {cname!r}")
+            if _SAFE_COL_RE.match(cname):
                 feat_cols[cname] = arr
                 added_names.append(cname)
         src_entry = dict(src)
@@ -1488,6 +1521,7 @@ def apply_text_plan(
     entity_key = plan.get("entity_key")
     if not kept or not sources or not entity_key or len(examples) == 0:
         return examples[["row_id"]].copy()
+    _require_unique_text_sources(sources)
 
     plan_backend = str(plan.get("backend", "tfidf"))
     eff_backend = "encode_fn" if encode_fn is not None else plan_backend
@@ -1610,7 +1644,7 @@ def apply_text_plan(
             n_components=n_comp,
             encoder_cache=cache,
         )
-        prefix = f"txt__{src['name']}__"
+        prefix = _text_source_prefix(str(src["name"]))
         for suffix, arr in cols_dict.items():
             cname = f"{prefix}{suffix}"
             feat_cols[cname] = arr

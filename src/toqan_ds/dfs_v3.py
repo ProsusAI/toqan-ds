@@ -63,6 +63,7 @@ V3_MAX_E2_NUM_COLS = 8
 V3_MAX_PEER_CAT_COLS = 16
 V3_MAX_PARENT_CAT_COLS = 16
 V3_MAX_PARENT_NUM_COLS = 16
+V3_MAX_PARENT_COLS = 8
 V3_MAX_ENUM_COLS = 12
 V3_MAX_ENUM_VALS = 5
 V3_ENUM_MAX_DISTINCT = 8
@@ -520,6 +521,27 @@ def _rank_categorical_columns(
         scored.append((-1, -round(info_score, 6), -round(cov, 4), col))
     scored.sort()
     return [c for _, _, _, c in scored[:limit]]
+
+
+def _limit_parent_columns(
+    sub: pd.DataFrame, numbers: list[str], categories: list[str], *, limit: int
+) -> tuple[list[str], list[str]]:
+    """Keep the ``limit`` most informative parent columns, ranking numerics and categories together."""
+    cols = [*numbers, *categories]
+    if len(cols) <= limit:
+        return numbers, categories
+    scores: dict[str, float] = {}
+    for col in cols:
+        nonnull = sub[col].dropna()
+        if len(nonnull) < 2:
+            scores[col] = 0.0
+            continue
+        counts = nonnull.astype(str).value_counts()
+        scores[col] = _informativeness(
+            len(nonnull) / len(sub), 1.0 - float(counts.iloc[0]) / len(nonnull), int(len(counts))
+        )
+    keep = set(sorted(cols, key=lambda c: (-round(scores[c], 6), c))[: max(0, limit)])
+    return [c for c in numbers if c in keep], [c for c in categories if c in keep]
 
 
 def _score_fk_column(sub: pd.DataFrame, col: str) -> tuple[bool, float, float]:
@@ -3366,6 +3388,10 @@ def build_dfs_v3_features(
                 p_cats = _rank_categorical_columns(psub, p_cats_all, limit=V3_MAX_PARENT_CAT_COLS)
             else:
                 p_cats = p_cats_all
+            if len(p_nums) + len(p_cats) > V3_MAX_PARENT_COLS:
+                if psub is None:
+                    psub = _sample_pre_cutoff(snap.frames[pname], pspec.time, last_train_cutoff, max_rows=50_000)
+                p_nums, p_cats = _limit_parent_columns(psub, p_nums, p_cats, limit=V3_MAX_PARENT_COLS)
             extra_tables = _discover_b_extra_tables(
                 snap,
                 entity_key=entity_key,

@@ -120,6 +120,8 @@ def test_wide_parent_categories_are_split_into_steps_with_identical_values(monke
         }),
     }
 
+    monkeypatch.setattr(dfs_v3, "V3_MAX_PARENT_COLS", 100)
+
     def build():
         return build_dfs_features(
             pd.DataFrame({"row_id": np.arange(n), "uid": np.arange(n), "cutoff": pd.Timestamp("2024-06-01")}),
@@ -159,3 +161,18 @@ def test_text_detection_has_no_coverage_cut_off(coverage):
     assert detect_text_columns(frame, reserved=set()) == ["summary", "note"]
     # Coverage still ranks: with room for one column the better-filled one wins
     assert detect_text_columns(frame, reserved=set(), max_cols=1) == ["summary"]
+
+
+def test_parent_columns_share_one_budget_ranked_by_information():
+    rng = np.random.default_rng(2)
+    n = 1000
+    frame = pd.DataFrame({
+        "amount": rng.normal(size=n),
+        "flag": [0.0] * 990 + [1.0] * 10,
+        "city": rng.choice(list("abcdefghij"), n),
+        "almost_empty": ["x", "y"] + [None] * (n - 2),
+    })
+    nums, cats = ["amount", "flag"], ["almost_empty", "city"]
+    assert dfs_v3._limit_parent_columns(frame, nums, cats, limit=4) == (nums, cats)
+    assert dfs_v3._limit_parent_columns(frame, nums, cats, limit=2) == (["amount"], ["city"])
+    assert dfs_v3.V3_MAX_PARENT_COLS == 8

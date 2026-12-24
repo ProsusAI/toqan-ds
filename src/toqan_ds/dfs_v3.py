@@ -58,17 +58,17 @@ V3_NUM_BASE_WINDOWS_DAYS: tuple[int, ...] = (3, 7, 28, 90)
 V3_BASE_DECAY_TAUS: tuple[int, ...] = (2, 7, 30, 120)
 V3_MAX_SIBLING_FKS = 4
 V3_MAX_BP_NUM_COLS = 2
-V3_MAX_B_EXTRA_TABLES = 8
-V3_MAX_E2_NUM_COLS = 3
-V3_MAX_PEER_CAT_COLS = 3
-V3_MAX_PARENT_CAT_COLS = 6
+V3_MAX_B_EXTRA_TABLES = 12
+V3_MAX_E2_NUM_COLS = 8
+V3_MAX_PEER_CAT_COLS = 16
+V3_MAX_PARENT_CAT_COLS = 16
 V3_MAX_PARENT_NUM_COLS = 16
-V3_MAX_ENUM_COLS = 6
+V3_MAX_ENUM_COLS = 12
 V3_MAX_ENUM_VALS = 5
 V3_ENUM_MAX_DISTINCT = 8
 V3_MAX_3HOP_TARGETS = 4
 V3_MAX_3HOP_NUM_COLS = 2
-V3_MAX_STATIC_GRAPH_EVENTS = 2
+V3_MAX_STATIC_GRAPH_EVENTS = 4
 V3_PEER_MIN_UNIQUE = 2
 V3_PEER_MAX_UNIQUE = 2000
 V3_PEER_MIN_COVERAGE = 0.10
@@ -658,7 +658,7 @@ def _discover_static_graph_tables(
                 other_fk, target_tbl = fk_scored[0][4], fk_scored[0][5]
             else:
                 other_fk, target_tbl = other_fks[0] if other_fks else (None, None)
-            # Find up to 2 timed event tables on target_tbl for strictly pre-cutoff neighbor activity
+            # Find the largest timed event tables on target_tbl for strictly pre-cutoff neighbor activity
             nb_events: list[dict[str, Any]] = []
             if other_fk and target_tbl:
                 ev_scored: list[tuple[int, str, str, dict[str, Any]]] = []

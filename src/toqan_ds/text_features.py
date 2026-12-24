@@ -76,6 +76,8 @@ DEFAULT_MAX_SOURCES = 8
 DEFAULT_MAX_CHILD_EVENTS_PER_ROW = 32
 DEFAULT_MAX_UNIQUE_TEXTS = 150_000
 DEFAULT_ENCODE_CHUNK_SIZE = 4096
+DEFAULT_ST_CHUNK_SIZE = 32_768
+DEFAULT_TFIDF_CHUNK_SIZE = 50_000
 TEXT_PROFILE_SAMPLE = 2000
 _FIXED_CUTOFF = "2000-01-01"
 _HEX_OR_UUID_RE = re.compile(r"^[0-9a-fA-F\-_]{16,}$")
@@ -156,15 +158,16 @@ def _decode_f32_array(blob: dict[str, Any]) -> np.ndarray:
 
 
 def _l2_normalize_csr_f32(mat: sp.csr_matrix) -> sp.csr_matrix:
-    """Row-wise L2-normalize a CSR matrix in float32 without densifying (zero rows stay zero)."""
-    out = mat.tocsr().astype(np.float32, copy=True)
+    """Row-wise L2-normalize a CSR matrix in float64 precision and return float32 CSR (zero rows stay zero)."""
+    out = mat.tocsr().astype(np.float64, copy=True)
     if out.nnz == 0:
-        return out
+        return out.astype(np.float32, copy=False)
     sq = np.asarray(out.multiply(out).sum(axis=1), dtype=np.float64).ravel()
     norms = np.sqrt(sq)
-    inv = np.where(norms > 1e-8, 1.0 / np.maximum(norms, 1e-8), 0.0).astype(np.float32)
+    inv = np.where(norms > 1e-8, 1.0 / np.maximum(norms, 1e-8), 0.0)
     row_nnz = np.diff(out.indptr)
     out.data *= np.repeat(inv, row_nnz)
+    out = out.astype(np.float32, copy=False)
     out.eliminate_zeros()
     return out
 
@@ -182,7 +185,12 @@ def _serialize_tfidf(tfidf: TfidfVectorizer) -> dict[str, Any]:
     }
 
 
-def _transform_tfidf_sparse(texts: list[str], tfidf_state: dict[str, Any]) -> sp.csr_matrix:
+def _transform_tfidf_sparse(
+    texts: list[str],
+    tfidf_state: dict[str, Any],
+    *,
+    chunk_size: int = DEFAULT_TFIDF_CHUNK_SIZE,
+) -> sp.csr_matrix:
     """Transform strings into an L2-normalized float32 CSR TF-IDF matrix using pure JSON state."""
     vocab = tfidf_state["tfidf_vocabulary"]
     idf = np.asarray(tfidf_state["tfidf_idf"], dtype=np.float64)
@@ -197,15 +205,23 @@ def _transform_tfidf_sparse(texts: list[str], tfidf_state: dict[str, Any]) -> sp
         ngram_range=ngram_range,
         token_pattern=token_pattern,
     )
-    mat = cv.transform(texts).tocsr().astype(np.float64, copy=True)
-    if mat.nnz > 0:
-        if sublinear_tf:
-            np.log(mat.data, out=mat.data)
-            mat.data += 1.0
-        mat.data *= idf[mat.indices]
-        if norm in ("l1", "l2"):
-            mat = sp_normalize(mat, norm=norm, axis=1, copy=False)
-    return _l2_normalize_csr_f32(mat)
+
+    def _transform_chunk(chunk_texts: list[str]) -> sp.csr_matrix:
+        mat = cv.transform(chunk_texts).tocsr().astype(np.float64, copy=True)
+        if mat.nnz > 0:
+            if sublinear_tf:
+                np.log(mat.data, out=mat.data)
+                mat.data += 1.0
+            mat.data *= idf[mat.indices]
+            if norm in ("l1", "l2"):
+                mat = sp_normalize(mat, norm=norm, axis=1, copy=False)
+        return _l2_normalize_csr_f32(mat)
+
+    csize = max(1, int(chunk_size))
+    if len(texts) <= csize:
+        return _transform_chunk(texts)
+    parts = [_transform_chunk(texts[s : s + csize]) for s in range(0, len(texts), csize)]
+    return sp.vstack(parts, format="csr")
 
 
 def resolve_text_model_name(model_name: str) -> str:
@@ -789,7 +805,7 @@ def _aggregate_embeddings_for_source(
     text_prefix: str | None = None,
     local_files_only: bool = False,
     encode_fn: Callable[[list[str]], np.ndarray] | None = None,
-    encode_chunk_size: int = DEFAULT_ENCODE_CHUNK_SIZE,
+    encode_chunk_size: int | None = None,
     batch_size: int,
     device: str,
     max_unique_texts: int,
@@ -803,6 +819,13 @@ def _aggregate_embeddings_for_source(
     """Aggregate deduplicated pre-cutoff embeddings into dense SVD + drift + length features."""
     if len(pairs) == 0:
         return {}, {"fitted": False}
+
+    default_chunk_size = (
+        DEFAULT_ST_CHUNK_SIZE if backend == "sentence_transformers" else DEFAULT_ENCODE_CHUNK_SIZE
+    )
+    eff_chunk_size = default_chunk_size if encode_chunk_size is None else int(encode_chunk_size)
+    if eff_chunk_size < 1:
+        raise ValueError(f"encode_chunk_size must be >= 1, got {encode_chunk_size!r}")
 
     # Map pairs to example positions and concatenate text ONLY for unique referenced rows
     pos_arr = pairs["row_id"].map(row_id_to_pos).to_numpy(dtype=np.int64)
@@ -826,30 +849,10 @@ def _aggregate_embeddings_for_source(
 
     # Deduplicate unique texts in deterministic lexicographical order (strictly among pre-cutoff rows)
     # so sparse/dense accumulation order and TF-IDF fitting are 100% independent of DuckDB row order
-    # and eval split contents.
+    # and eval split contents. Never drop train or prediction pairs.
     uniq_texts = sorted(set(texts_valid))
     uniq_map = {txt: i for i, txt in enumerate(uniq_texts)}
     txt_ids = np.fromiter((uniq_map[t] for t in texts_valid), dtype=np.int64, count=len(texts_valid))
-
-    # Only fitting has a frequency budget. Never discard a prediction pair
-    # based on other queries, even when training and scoring in one call.
-    if train_count is not None and len(uniq_texts) > max_unique_texts:
-        train = pos_arr < train_count
-        counts = np.bincount(txt_ids[train], minlength=len(uniq_texts))
-        present = np.flatnonzero(counts)
-        if len(present) > max_unique_texts:
-            order = np.argsort(-counts[present], kind="stable")  # ties by sorted text
-            keep = np.zeros(len(uniq_texts), dtype=bool)
-            keep[present[order[:max_unique_texts]]] = True
-            ok = ~train | keep[txt_ids]
-            if not (ok & train).any():
-                return {}, {"fitted": False}
-            pos_arr = pos_arr[ok]
-            age_arr = age_arr[ok]
-            char_lens = char_lens[ok]
-            word_cnts = word_cnts[ok]
-            top_ids, txt_ids = np.unique(txt_ids[ok], return_inverse=True)
-            uniq_texts = [uniq_texts[i] for i in top_ids]
 
     # Canonical pair ordering per example guarantees bit-reproducible pooling regardless of DuckDB threads
     pair_order = np.lexsort((age_arr, txt_ids, pos_arr))
@@ -874,11 +877,20 @@ def _aggregate_embeddings_for_source(
     if backend == "tfidf":
         # Memory-safe sparse CSR TF-IDF path (zero dense .toarray() allocation!)
         if fitted_tfidf_state is None:
-            tr_mask_pairs = pos_arr < (n_examples if train_count is None else train_count)
-            tr_uids = sorted(set(txt_ids[tr_mask_pairs].tolist()))
-            tr_corpus = [uniq_texts[u] for u in tr_uids]
-            if not tr_corpus:
+            n_tr_vocab = n_examples if train_count is None else int(train_count)
+            if n_tr_vocab <= 0:
                 return {}, {"fitted": False}
+            tr_mask_pairs = pos_arr < n_tr_vocab
+            tr_uids = np.unique(txt_ids[tr_mask_pairs])
+            if len(tr_uids) == 0:
+                return {}, {"fitted": False}
+            if int(max_unique_texts) > 0 and len(tr_uids) > int(max_unique_texts):
+                # Deterministic random subsample of unique training texts for vocabulary fitting only
+                rng = np.random.default_rng(int(seed))
+                sampled_idx = rng.choice(len(tr_uids), size=int(max_unique_texts), replace=False)
+                sampled_idx.sort()
+                tr_uids = tr_uids[sampled_idx]
+            tr_corpus = [uniq_texts[int(u)] for u in tr_uids]
             tfidf_fit = TfidfVectorizer(
                 max_features=2048,
                 ngram_range=(1, 2),
@@ -896,35 +908,40 @@ def _aggregate_embeddings_for_source(
         uniq_csr = _transform_tfidf_sparse(uniq_texts, tfidf_state_out)
         dim = int(uniq_csr.shape[1])
 
-        w_mean = (1.0 / np.maximum(cnt[pos_arr], 1.0)).astype(np.float32)
+        w_mean = 1.0 / np.maximum(cnt[pos_arr], 1.0)
         W_mean = sp.csr_matrix(
             (w_mean, (pos_arr, txt_ids)),
             shape=(n_examples, len(uniq_texts)),
-            dtype=np.float32,
+            dtype=np.float64,
         )
         mean_unit_csr = _l2_normalize_csr_f32(W_mean @ uniq_csr)
 
         if not is_entity:
-            w_sum = np.zeros(n_examples, dtype=np.float64)
-            weights = np.exp(-age_arr / max(float(decay_tau_days), 1e-6)).astype(np.float32)
-            np.add.at(w_sum, pos_arr, weights.astype(np.float64))
-            has_w = w_sum > 1e-12
-            denom = np.where(has_w[pos_arr], w_sum[pos_arr], 1.0)
-            w_decay = np.where(has_w[pos_arr], weights.astype(np.float64) / denom, 0.0).astype(np.float32)
-            W_decay = sp.csr_matrix(
-                (w_decay, (pos_arr, txt_ids)),
-                shape=(n_examples, len(uniq_texts)),
-                dtype=np.float32,
-            )
-            decay_unit_csr = _l2_normalize_csr_f32(W_decay @ uniq_csr)
-            dot = np.asarray(mean_unit_csr.multiply(decay_unit_csr).sum(axis=1), dtype=np.float32).ravel()
-            cos_drift = np.where(has_text & (cnt >= 2), dot, np.nan).astype(np.float32)
-            if np.all(has_w[has_text]):
-                proj_input_csr = decay_unit_csr
+            if not np.any(cnt >= 2):
+                cos_drift = np.full(n_examples, np.nan, dtype=np.float32)
+                proj_input_csr = mean_unit_csr
             else:
-                sel_decay = sp.diags(has_w.astype(np.float32), format="csr")
-                sel_mean = sp.diags((~has_w).astype(np.float32), format="csr")
-                proj_input_csr = (sel_decay @ decay_unit_csr + sel_mean @ mean_unit_csr).tocsr()
+                w_sum = np.zeros(n_examples, dtype=np.float64)
+                weights = np.exp(-age_arr / max(float(decay_tau_days), 1e-6))
+                np.add.at(w_sum, pos_arr, weights)
+                has_w = w_sum > 1e-12
+                use_decay = has_w & (cnt >= 2)
+                denom = np.where(use_decay[pos_arr], w_sum[pos_arr], 1.0)
+                w_decay = np.where(use_decay[pos_arr], weights / denom, 0.0)
+                W_decay = sp.csr_matrix(
+                    (w_decay, (pos_arr, txt_ids)),
+                    shape=(n_examples, len(uniq_texts)),
+                    dtype=np.float64,
+                )
+                decay_unit_csr = _l2_normalize_csr_f32(W_decay @ uniq_csr)
+                dot = np.asarray(mean_unit_csr.multiply(decay_unit_csr).sum(axis=1), dtype=np.float32).ravel()
+                cos_drift = np.where(has_text & (cnt >= 2), dot, np.nan).astype(np.float32)
+                if np.all(use_decay[has_text]):
+                    proj_input_csr = decay_unit_csr
+                else:
+                    sel_decay = sp.diags(use_decay.astype(np.float32), format="csr")
+                    sel_mean = sp.diags((~use_decay).astype(np.float32), format="csr")
+                    proj_input_csr = (sel_decay @ decay_unit_csr + sel_mean @ mean_unit_csr).tocsr()
         else:
             proj_input_csr = mean_unit_csr
 
@@ -952,85 +969,227 @@ def _aggregate_embeddings_for_source(
         proj = np.asarray(proj_input_csr @ svd_components.T, dtype=np.float32)
         proj[~has_text] = np.nan
     else:
-        # Dense neural embedding path: encode_fn callback OR sentence_transformers
-        if encode_fn is not None or backend == "encode_fn":
-            if encode_fn is None:
-                raise ValueError("encode_fn must be provided when backend='encode_fn'")
-            uniq_emb = _encode_unique_fn(
-                uniq_texts,
-                encode_fn=encode_fn,
-                chunk_size=encode_chunk_size,
-                text_prefix=resolved_prefix,
-            )
-        else:
-            uniq_emb = _encode_unique_st(
-                uniq_texts,
-                model_name=model_name,
-                model_revision=model_revision,
-                text_prefix=resolved_prefix,
-                local_files_only=local_files_only,
-                batch_size=batch_size,
-                device=device,
-                encoder_cache=encoder_cache,
-            )
-        dim = int(uniq_emb.shape[1])
-
-        mean_emb = np.zeros((n_examples, dim), dtype=np.float32)
-        chunk = 200_000
-        for s in range(0, len(pos_arr), chunk):
-            e = min(len(pos_arr), s + chunk)
-            np.add.at(mean_emb, pos_arr[s:e], uniq_emb[txt_ids[s:e]])
-
-        mean_emb[has_text] /= cnt[has_text, None].astype(np.float32)
-        m_norms = np.linalg.norm(mean_emb, axis=1, keepdims=True)
-        mean_unit = np.where(m_norms > 1e-8, mean_emb / np.maximum(m_norms, 1e-8), 0.0).astype(np.float32)
-
-        if not is_entity:
-            decay_emb = np.zeros((n_examples, dim), dtype=np.float32)
-            w_sum = np.zeros(n_examples, dtype=np.float64)
-            weights = np.exp(-age_arr / max(float(decay_tau_days), 1e-6)).astype(np.float32)
-            np.add.at(w_sum, pos_arr, weights.astype(np.float64))
-            for s in range(0, len(pos_arr), chunk):
-                e = min(len(pos_arr), s + chunk)
-                np.add.at(decay_emb, pos_arr[s:e], uniq_emb[txt_ids[s:e]] * weights[s:e, None])
-            has_w = w_sum > 1e-12
-            decay_emb[has_w] /= w_sum[has_w, None].astype(np.float32)
-            d_norms = np.linalg.norm(decay_emb, axis=1, keepdims=True)
-            decay_unit = np.where(
-                d_norms > 1e-8, decay_emb / np.maximum(d_norms, 1e-8), 0.0
-            ).astype(np.float32)
-            cos_drift = np.where(
-                has_text & (cnt >= 2),
-                np.sum(mean_unit * decay_unit, axis=1),
-                np.nan,
-            ).astype(np.float32)
-            proj_input = np.where(has_w[:, None], decay_unit, mean_unit)
-        else:
-            proj_input = mean_unit
+        # Chunked dense neural embedding path: encode_fn callback OR sentence_transformers.
+        # Encodes uniq_texts in bounded chunks and accumulates directly per example without ever
+        # materializing a full (len(uniq_texts), dim) embedding matrix in RAM.
+        use_encode_fn = encode_fn is not None or backend == "encode_fn"
+        if use_encode_fn and encode_fn is None:
+            raise ValueError("encode_fn must be provided when backend='encode_fn'")
 
         if fitted_svd_components is None:
-            n_tr = train_count if train_count is not None else n_examples
-            tr_valid = has_text[:n_tr]
-            X_tr_emb = proj_input[:n_tr][tr_valid]
-            if len(X_tr_emb) < 5 or dim < 2:
+            n_tr_check = train_count if train_count is not None else n_examples
+            if n_tr_check <= 0 or int(has_text[:n_tr_check].sum()) < 5:
                 return {}, {"fitted": False}
-            if len(X_tr_emb) > 100_000:
-                step = max(1, len(X_tr_emb) // 100_000)
-                X_tr_fit = X_tr_emb[::step][:100_000]
-            else:
-                X_tr_fit = X_tr_emb
-            k = min(int(n_components), dim - 1, len(X_tr_fit) - 1)
-            if k < 1:
-                return {}, {"fitted": False}
-            svd = TruncatedSVD(n_components=k, random_state=int(seed))
-            svd.fit(X_tr_fit)
-            svd_components = np.ascontiguousarray(svd.components_, dtype=np.float32)
-        else:
-            svd_components = np.ascontiguousarray(fitted_svd_components, dtype=np.float32)
-            k = int(svd_components.shape[0])
 
-        proj = (proj_input @ svd_components.T).astype(np.float32)
-        proj[~has_text] = np.nan
+        # Sort pairs stably by txt_ids; since uniq_texts is lexicographically sorted and pairs are
+        # pre-sorted by (pos, txt_id, age), iterating chunks [start, end) accumulates every example's
+        # pairs in exact canonical (text, age) order regardless of chunk_size, batch size, or eval rows.
+        order_by_txt = np.argsort(txt_ids, kind="mergesort")
+        sorted_tid = txt_ids[order_by_txt]
+        sorted_pos = pos_arr[order_by_txt]
+
+        has_multi_any = bool(np.any(cnt >= 2))
+        multi_idx = np.flatnonzero(cnt >= 2) if (not is_entity and has_multi_any) else np.empty(0, dtype=np.int64)
+        need_decay = len(multi_idx) > 0
+        pos_to_dslot: np.ndarray | None = None
+        sorted_w: np.ndarray | None = None
+        w_sum: np.ndarray | None = None
+        if need_decay:
+            pos_to_dslot = np.full(n_examples, -1, dtype=np.int64)
+            pos_to_dslot[multi_idx] = np.arange(len(multi_idx), dtype=np.int64)
+            weights = np.exp(-age_arr / max(float(decay_tau_days), 1e-6))
+            w_sum = np.zeros(n_examples, dtype=np.float64)
+            np.add.at(w_sum, pos_arr, weights)
+            sorted_w = weights[order_by_txt]
+        del order_by_txt
+
+        # At replay time with at most 1 text per row, project each chunk directly into (n_examples, k)
+        # without allocating an (n_examples, dim) accumulator.
+        direct_replay_proj = (fitted_svd_components is not None) and (not has_multi_any)
+        svd_components_in: np.ndarray | None = (
+            np.ascontiguousarray(fitted_svd_components, dtype=np.float32)
+            if fitted_svd_components is not None
+            else None
+        )
+        local_cache = encoder_cache if encoder_cache is not None else {}
+
+        dim: int | None = None
+        acc_dtype: Any = np.float32
+        mean_acc: np.ndarray | None = None
+        decay_acc: np.ndarray | None = None
+        proj_direct: np.ndarray | None = None
+        pair_subchunk = 65_536
+
+        for start in range(0, len(uniq_texts), eff_chunk_size):
+            end = min(len(uniq_texts), start + eff_chunk_size)
+            chunk_texts = uniq_texts[start:end]
+            if use_encode_fn:
+                assert encode_fn is not None
+                chunk_emb = _encode_unique_fn(
+                    chunk_texts,
+                    encode_fn=encode_fn,
+                    chunk_size=eff_chunk_size,
+                    text_prefix=resolved_prefix,
+                )
+            else:
+                chunk_emb = _encode_unique_st(
+                    chunk_texts,
+                    model_name=model_name,
+                    model_revision=model_revision,
+                    text_prefix=resolved_prefix,
+                    local_files_only=local_files_only,
+                    batch_size=batch_size,
+                    device=device,
+                    encoder_cache=local_cache,
+                )
+                c_norms = np.linalg.norm(chunk_emb, axis=1, keepdims=True)
+                chunk_emb = np.where(
+                    c_norms > 1e-8, chunk_emb / np.maximum(c_norms, 1e-8), 0.0
+                ).astype(np.float32)
+
+            c_dim = int(chunk_emb.shape[1])
+            if dim is None:
+                dim = c_dim
+                if direct_replay_proj:
+                    assert svd_components_in is not None
+                    if int(svd_components_in.shape[1]) != dim:
+                        raise ValueError(
+                            f"Fitted SVD dim {svd_components_in.shape[1]} != encoder dim {dim}"
+                        )
+                    proj_direct = np.full(
+                        (n_examples, int(svd_components_in.shape[0])), np.nan, dtype=np.float32
+                    )
+                else:
+                    # Use float64 accumulators for multi-event summation when bounded (<= 1 GiB)
+                    acc_dtype = (
+                        np.float64
+                        if (has_multi_any and (n_examples * dim <= 125_000_000))
+                        else np.float32
+                    )
+                    mean_acc = np.zeros((n_examples, dim), dtype=acc_dtype)
+                    if need_decay:
+                        decay_acc = np.zeros((len(multi_idx), dim), dtype=acc_dtype)
+            elif c_dim != dim:
+                raise ValueError(
+                    f"Encoder returned inconsistent embedding dimension {c_dim} != {dim}"
+                )
+
+            p_start = int(np.searchsorted(sorted_tid, start, side="left"))
+            p_end = int(np.searchsorted(sorted_tid, end, side="left"))
+            if p_start >= p_end:
+                continue
+
+            if direct_replay_proj:
+                assert proj_direct is not None and svd_components_in is not None
+                chunk_proj = (chunk_emb @ svd_components_in.T).astype(np.float32)
+                for ps in range(p_start, p_end, pair_subchunk):
+                    pe = min(p_end, ps + pair_subchunk)
+                    proj_direct[sorted_pos[ps:pe]] = chunk_proj[sorted_tid[ps:pe] - start]
+            else:
+                assert mean_acc is not None
+                for ps in range(p_start, p_end, pair_subchunk):
+                    pe = min(p_end, ps + pair_subchunk)
+                    sub_pos = sorted_pos[ps:pe]
+                    sub_ltid = sorted_tid[ps:pe] - start
+                    sub_vecs = chunk_emb[sub_ltid]
+                    if not has_multi_any:
+                        mean_acc[sub_pos] = sub_vecs
+                    else:
+                        np.add.at(mean_acc, sub_pos, sub_vecs)
+                        if need_decay:
+                            assert (
+                                pos_to_dslot is not None
+                                and sorted_w is not None
+                                and decay_acc is not None
+                            )
+                            sub_dslot = pos_to_dslot[sub_pos]
+                            d_mask = sub_dslot >= 0
+                            if d_mask.any():
+                                sub_w = sorted_w[ps:pe][d_mask]
+                                np.add.at(
+                                    decay_acc,
+                                    sub_dslot[d_mask],
+                                    sub_vecs[d_mask].astype(acc_dtype, copy=False) * sub_w[:, None],
+                                )
+
+        assert dim is not None
+        if direct_replay_proj:
+            assert proj_direct is not None and svd_components_in is not None
+            svd_components = svd_components_in
+            k = int(svd_components.shape[0])
+            proj = proj_direct
+            proj[~has_text] = np.nan
+            if not is_entity:
+                cos_drift = np.full(n_examples, np.nan, dtype=np.float32)
+        else:
+            assert mean_acc is not None
+            # Normalize mean_acc in-place in row blocks (no second (n_examples, dim) copy)
+            row_chunk = 200_000
+            for rs in range(0, n_examples, row_chunk):
+                re_ = min(n_examples, rs + row_chunk)
+                block = mean_acc[rs:re_]
+                ht_b = has_text[rs:re_]
+                if ht_b.any():
+                    if has_multi_any:
+                        block[ht_b] /= cnt[rs:re_][ht_b, None].astype(acc_dtype)
+                    norms = np.linalg.norm(block, axis=1, keepdims=True)
+                    valid_n = norms.ravel() > 1e-8
+                    block[valid_n] /= norms[valid_n]
+                    block[~valid_n] = 0.0
+
+            if not is_entity:
+                cos_drift = np.full(n_examples, np.nan, dtype=np.float32)
+                if need_decay:
+                    assert decay_acc is not None and w_sum is not None
+                    w_multi = w_sum[multi_idx]
+                    has_w_multi = w_multi > 1e-12
+                    if has_w_multi.any():
+                        decay_acc[has_w_multi] /= w_multi[has_w_multi, None].astype(acc_dtype)
+                    d_norms = np.linalg.norm(decay_acc, axis=1, keepdims=True)
+                    valid_d = d_norms.ravel() > 1e-8
+                    decay_acc[valid_d] /= d_norms[valid_d]
+                    decay_acc[~valid_d] = 0.0
+                    cos_drift[multi_idx] = np.sum(
+                        mean_acc[multi_idx].astype(np.float32, copy=False)
+                        * decay_acc.astype(np.float32, copy=False),
+                        axis=1,
+                    ).astype(np.float32)
+                    if has_w_multi.any():
+                        mean_acc[multi_idx[has_w_multi]] = decay_acc[has_w_multi]
+                    del decay_acc
+
+            if svd_components_in is None:
+                n_tr = train_count if train_count is not None else n_examples
+                tr_valid_idx = np.flatnonzero(has_text[:n_tr])
+                if len(tr_valid_idx) < 5 or dim < 2:
+                    return {}, {"fitted": False}
+                if len(tr_valid_idx) > 100_000:
+                    step = max(1, len(tr_valid_idx) // 100_000)
+                    tr_fit_idx = tr_valid_idx[::step][:100_000]
+                else:
+                    tr_fit_idx = tr_valid_idx
+                X_tr_fit = np.asarray(mean_acc[tr_fit_idx], dtype=np.float32)
+                k = min(int(n_components), dim - 1, len(tr_fit_idx) - 1)
+                if k < 1:
+                    return {}, {"fitted": False}
+                svd = TruncatedSVD(n_components=k, random_state=int(seed))
+                svd.fit(X_tr_fit)
+                svd_components = np.ascontiguousarray(svd.components_, dtype=np.float32)
+            else:
+                svd_components = svd_components_in
+                k = int(svd_components.shape[0])
+
+            proj = np.full((n_examples, k), np.nan, dtype=np.float32)
+            svd_t = svd_components.T
+            for rs in range(0, n_examples, row_chunk):
+                re_ = min(n_examples, rs + row_chunk)
+                ht_b = has_text[rs:re_]
+                if ht_b.any():
+                    block_proj = (
+                        np.asarray(mean_acc[rs:re_], dtype=np.float32) @ svd_t
+                    ).astype(np.float32)
+                    block_proj[~ht_b] = np.nan
+                    proj[rs:re_] = block_proj
 
     out_cols: dict[str, np.ndarray] = {}
     for j in range(k):
@@ -1069,7 +1228,7 @@ def build_text_features(
     text_prefix: str | None = None,
     local_files_only: bool = False,
     encode_fn: Callable[[list[str]], np.ndarray] | None = None,
-    encode_chunk_size: int = DEFAULT_ENCODE_CHUNK_SIZE,
+    encode_chunk_size: int | None = None,
     n_components: int = DEFAULT_TEXT_SVD_COMPONENTS,
     max_sources: int = DEFAULT_MAX_SOURCES,
     filter_target_names: bool = True,
@@ -1088,14 +1247,21 @@ def build_text_features(
     seed: int = 0,
     encoder_cache: dict[str, Any] | None = None,
 ) -> TextBuildResult:
-    """Discover text sources and fit SVD. The unique-text cap applies only to training.
+    """Discover text sources, encode all train/eval texts in bounded chunks, and fit SVD.
 
+    ``max_unique_texts`` caps only the deterministic random training-corpus sample used
+    to fit the ``TfidfVectorizer`` vocabulary; no train or prediction pairs are dropped.
     Disable ``filter_target_names`` only when targets are isolated from feature tables.
     """
-    if int(encode_chunk_size) < 1:
-        raise ValueError(f"encode_chunk_size must be >= 1, got {encode_chunk_size!r}")
     resolved_model = resolve_text_model_name(model_name)
     resolved_backend = _resolve_backend(backend, has_encode_fn=(encode_fn is not None))
+    eff_chunk_size = (
+        (DEFAULT_ST_CHUNK_SIZE if resolved_backend == "sentence_transformers" else DEFAULT_ENCODE_CHUNK_SIZE)
+        if encode_chunk_size is None
+        else int(encode_chunk_size)
+    )
+    if eff_chunk_size < 1:
+        raise ValueError(f"encode_chunk_size must be >= 1, got {encode_chunk_size!r}")
     resolved_revision = resolve_text_model_revision(resolved_model, model_revision)
     resolved_prefix = resolve_text_prefix(resolved_model, text_prefix)
     empty_plan: dict[str, Any] = {
@@ -1105,7 +1271,7 @@ def build_text_features(
         "model_revision": resolved_revision,
         "text_prefix": resolved_prefix,
         "local_files_only": bool(local_files_only),
-        "encode_chunk_size": int(encode_chunk_size),
+        "encode_chunk_size": int(eff_chunk_size),
         "entity_key": None,
         "sources": [],
         "kept_columns": [],
@@ -1189,7 +1355,7 @@ def build_text_features(
             text_prefix=resolved_prefix,
             local_files_only=local_files_only,
             encode_fn=encode_fn,
-            encode_chunk_size=encode_chunk_size,
+            encode_chunk_size=eff_chunk_size,
             batch_size=batch_size,
             device=device,
             max_unique_texts=max_unique_texts,
@@ -1232,7 +1398,7 @@ def build_text_features(
         "model_revision": resolved_revision,
         "text_prefix": resolved_prefix,
         "local_files_only": bool(local_files_only),
-        "encode_chunk_size": int(encode_chunk_size),
+        "encode_chunk_size": int(eff_chunk_size),
         "entity_key": str(entity_key),
         "entity_table": str(entity_table) if entity_table is not None else None,
         "cutoff_column": str(cutoff_column) if cutoff_column is not None else None,
@@ -1297,10 +1463,13 @@ def apply_text_plan(
         raise ValueError(
             "Plan was built with backend='encode_fn'; pass encode_fn=... to apply_text_plan()."
         )
+    default_chunk_size = (
+        DEFAULT_ST_CHUNK_SIZE if eff_backend == "sentence_transformers" else DEFAULT_ENCODE_CHUNK_SIZE
+    )
     eff_chunk_size = (
         int(encode_chunk_size)
         if encode_chunk_size is not None
-        else int(plan.get("encode_chunk_size", DEFAULT_ENCODE_CHUNK_SIZE))
+        else int(plan.get("encode_chunk_size", default_chunk_size))
     )
     if eff_chunk_size < 1:
         raise ValueError(f"encode_chunk_size must be >= 1, got {eff_chunk_size!r}")

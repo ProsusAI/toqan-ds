@@ -699,4 +699,300 @@ def test_filter_target_names_false_applies_to_v1_and_v2_presets(preset):
         assert any(needle in c for c in res_unfiltered.features.columns), (preset, needle)
 
 
+def test_text_no_pair_drop_above_max_unique_and_unbiased_tfidf_sampling(monkeypatch):
+    """Fix 1: zero train/test pairs dropped when n_unique > max_unique_texts; unbiased seeded TF-IDF sample."""
+    import sys
+    import types
+
+    n_train, n_eval = 40, 20
+    n_ent = n_train + n_eval
+    rows = []
+    ev_id = 0
+    # 200 unique training texts: first 100 alphabetically start with 'aaa_' (token alphaonly),
+    # last 100 start with 'zzz_' (token zetaonly) so alphabetical truncation would drop all zetaonly rows.
+    for ent in range(1, n_train + 1):
+        prefix = "aaa" if ent <= n_train // 2 else "zzz"
+        marker = "alphaonly" if ent <= n_train // 2 else "zetaonly"
+        for j in range(5):
+            txt = f"{prefix}_rev_{ent:03d}_{j} {marker} customer review about delivery speed and packaging"
+            rows.append((ev_id, ent, pd.Timestamp("2024-01-01") + pd.Timedelta(days=j), txt))
+            ev_id += 1
+    for ent in range(n_train + 1, n_ent + 1):
+        for j in range(5):
+            txt = f"mmm_eval_{ent:03d}_{j} evalonly customer review about freshness and courier quality"
+            rows.append((ev_id, ent, pd.Timestamp("2024-01-01") + pd.Timedelta(days=j), txt))
+            ev_id += 1
+
+    events = pd.DataFrame(rows, columns=["ev_id", "ent_id", "ev_time", "review"])
+    ex_all = pd.DataFrame({
+        "row_id": np.arange(n_ent),
+        "ent_id": np.arange(1, n_ent + 1),
+        "cutoff": pd.Timestamp("2024-02-01"),
+    })
+    ex_tr = ex_all.iloc[:n_train].copy()
+    ex_ev = ex_all.iloc[n_train:].copy()
+
+    def _hash_embed(texts: list[str]) -> np.ndarray:
+        out = np.zeros((len(texts), 12), dtype=np.float32)
+        for i, txt in enumerate(texts):
+            digest = hashlib.sha256(txt.encode("utf-8")).digest()
+            vals = np.frombuffer(digest[:24], dtype=np.uint16).astype(np.float32)
+            out[i] = (vals - 32768.0) / 1000.0
+        return out
+
+    # 1) TF-IDF: 200 unique train texts with max_unique_texts=50 keeps 100% of train & eval rows,
+    #    random-samples vocab without alphabetical bias, is deterministic by seed, and train-invariant to eval.
+    res_s0_tr = build_text_features(
+        ex_tr,
+        {"events": events},
+        cutoff_column="cutoff",
+        time_columns={"events": "ev_time"},
+        key_columns=["ent_id"],
+        train_count=n_train,
+        backend="tfidf",
+        max_unique_texts=50,
+        n_components=4,
+        seed=0,
+    )
+    res_s0_repeat = build_text_features(
+        ex_tr,
+        {"events": events},
+        cutoff_column="cutoff",
+        time_columns={"events": "ev_time"},
+        key_columns=["ent_id"],
+        train_count=n_train,
+        backend="tfidf",
+        max_unique_texts=50,
+        n_components=4,
+        seed=0,
+    )
+    res_s0_joint = build_text_features(
+        ex_all,
+        {"events": events},
+        cutoff_column="cutoff",
+        time_columns={"events": "ev_time"},
+        key_columns=["ent_id"],
+        train_count=n_train,
+        backend="tfidf",
+        max_unique_texts=50,
+        n_components=4,
+        seed=0,
+    )
+    res_s1_tr = build_text_features(
+        ex_tr,
+        {"events": events},
+        cutoff_column="cutoff",
+        time_columns={"events": "ev_time"},
+        key_columns=["ent_id"],
+        train_count=n_train,
+        backend="tfidf",
+        max_unique_texts=50,
+        n_components=4,
+        seed=1,
+    )
+
+    has_col = "txt__events__has_text"
+    # Zero dropped rows in BOTH train AND test
+    assert res_s0_joint.features[has_col].eq(1.0).all()
+    assert res_s0_tr.features[has_col].eq(1.0).all()
+    # All 300 unique train+eval texts are transformed (not truncated to 50)
+    assert res_s0_joint.stats["sources"][0]["n_unique_encoded"] == 300
+    assert res_s0_tr.stats["sources"][0]["n_unique_encoded"] == 200
+    # Unbiased random sampling hits BOTH 'aaa'/'alphaonly' and 'zzz'/'zetaonly' halves
+    vocab_s0 = set(res_s0_tr.plan["sources"][0]["tfidf_vocabulary"].keys())
+    assert "alphaonly" in vocab_s0
+    assert "zetaonly" in vocab_s0
+    # Reproducible with same seed & train-invariant to eval split
+    assert res_s0_tr.plan["sources"][0]["tfidf_vocabulary"] == res_s0_repeat.plan["sources"][0]["tfidf_vocabulary"]
+    assert res_s0_tr.plan["sources"][0]["tfidf_vocabulary"] == res_s0_joint.plan["sources"][0]["tfidf_vocabulary"]
+    pd.testing.assert_frame_equal(res_s0_tr.features, res_s0_repeat.features)
+    pd.testing.assert_frame_equal(
+        res_s0_tr.features.reset_index(drop=True),
+        res_s0_joint.features.iloc[:n_train].reset_index(drop=True),
+    )
+    # Different seed produces a different vocabulary subsample
+    assert res_s0_tr.plan["sources"][0]["tfidf_vocabulary"] != res_s1_tr.plan["sources"][0]["tfidf_vocabulary"]
+    # Strict single-row vs batch invariance (atol=1e-12) for TF-IDF replay
+    ev_batch = apply_text_plan(res_s0_tr.plan, ex_ev, {"events": events})
+    assert ev_batch[has_col].eq(1.0).all()
+    for i in (0, 7, len(ex_ev) - 1):
+        ev_single = apply_text_plan(res_s0_tr.plan, ex_ev.iloc[[i]], {"events": events})
+        pd.testing.assert_frame_equal(
+            ev_batch.iloc[[i]].reset_index(drop=True),
+            ev_single.reset_index(drop=True),
+            check_exact=False,
+            atol=1e-12,
+            rtol=0.0,
+        )
+
+    # 2) Dense mocked sentence_transformers: 100% of train & eval texts encoded even with max_unique_texts=50
+    fake_torch = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    seen_st_chunk_sizes: list[int] = []
+
+    class _MockST:
+        def __init__(self, model_name, **kwargs):
+            self.model_name = model_name
+
+        def get_sentence_embedding_dimension(self):
+            return 12
+
+        def encode(self, texts, **kwargs):
+            seen_st_chunk_sizes.append(len(texts))
+            return _hash_embed(list(texts))
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", types.SimpleNamespace(SentenceTransformer=_MockST))
+    res_st = build_text_features(
+        ex_all,
+        {"events": events},
+        cutoff_column="cutoff",
+        time_columns={"events": "ev_time"},
+        key_columns=["ent_id"],
+        train_count=n_train,
+        backend="sentence_transformers",
+        max_unique_texts=50,
+        encode_chunk_size=37,
+        n_components=4,
+        device="cpu",
+        seed=0,
+    )
+    assert res_st.features[has_col].eq(1.0).all()
+    assert res_st.stats["sources"][0]["n_unique_encoded"] == 300
+    assert all(1 <= sz <= 37 for sz in seen_st_chunk_sizes)
+    assert sum(seen_st_chunk_sizes) == 300
+
+
+def test_chunked_dense_accumulation_matches_unchunked_and_single_row_invariance(monkeypatch):
+    """Fix 1: small chunk_size=7 matches large chunk_size=10_000 and preserves exact 1-row invariance."""
+    import sys
+    import types
+
+    rng = np.random.default_rng(42)
+    n_train, n_eval = 30, 15
+    n_ent = n_train + n_eval
+
+    # Build a dataset with varied event counts per entity (1 event, 2..6 events, plus cold-start 0 events)
+    # to test both multi-event decay accumulation and single-event direct replay projection.
+    rows = []
+    ev_id = 0
+    for ent in range(1, n_ent + 1):
+        # Entity 35 in eval gets exactly 1 event; entity 45 gets 0 events (cold-start)
+        if ent == n_ent:
+            continue
+        n_ev = 1 if (ent % 7 == 0) else int(rng.integers(2, 7))
+        for j in range(n_ev):
+            day = int(rng.integers(0, 60))
+            txt = f"product feedback entry {ent:03d}_{j} describing durability value and shipping speed"
+            rows.append((ev_id, ent, pd.Timestamp("2024-01-01") + pd.Timedelta(days=day), txt))
+            ev_id += 1
+    events = pd.DataFrame(rows, columns=["ev_id", "ent_id", "ev_time", "review"])
+
+    # Also build a single-event-per-row table (exercises fast_latest_only / direct replay projection path)
+    single_events = events.sort_values(["ent_id", "ev_time"]).groupby("ent_id", as_index=False).last()
+
+    ex_all = pd.DataFrame({
+        "row_id": np.arange(n_ent),
+        "ent_id": np.arange(1, n_ent + 1),
+        "cutoff": pd.Timestamp("2024-04-01"),
+    })
+    ex_eval = ex_all.iloc[n_train:].copy()
+
+    def _hash_embed(texts: list[str]) -> np.ndarray:
+        out = np.zeros((len(texts), 16), dtype=np.float32)
+        for i, txt in enumerate(texts):
+            digest = hashlib.sha256(txt.encode("utf-8")).digest()
+            vals = np.frombuffer(digest[:32], dtype=np.uint16).astype(np.float32)
+            out[i] = (vals - 32768.0) / 1000.0
+        return out
+
+    fake_torch = types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    st_calls: list[int] = []
+
+    class _MockST:
+        def __init__(self, model_name, **kwargs):
+            self.model_name = model_name
+
+        def get_sentence_embedding_dimension(self):
+            return 16
+
+        def encode(self, texts, **kwargs):
+            st_calls.append(len(texts))
+            return _hash_embed(list(texts))
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", types.SimpleNamespace(SentenceTransformer=_MockST))
+
+    for tbl_label, ev_tbl in (("multi_event", events), ("single_event", single_events)):
+        for backend_kw, replay_kw in (
+            ({"backend": "encode_fn", "encode_fn": _hash_embed}, {"encode_fn": _hash_embed}),
+            ({"backend": "sentence_transformers", "device": "cpu"}, {}),
+        ):
+            st_calls.clear()
+            res_small = build_text_features(
+                ex_all,
+                {"events": ev_tbl},
+                cutoff_column="cutoff",
+                time_columns={"events": "ev_time"},
+                key_columns=["ent_id"],
+                train_count=n_train,
+                encode_chunk_size=7,
+                n_components=5,
+                seed=0,
+                **backend_kw,
+            )
+            if backend_kw["backend"] == "sentence_transformers":
+                assert len(st_calls) > 1 and max(st_calls) <= 7
+
+            res_large = build_text_features(
+                ex_all,
+                {"events": ev_tbl},
+                cutoff_column="cutoff",
+                time_columns={"events": "ev_time"},
+                key_columns=["ent_id"],
+                train_count=n_train,
+                encode_chunk_size=10_000,
+                n_components=5,
+                seed=0,
+                **backend_kw,
+            )
+
+            pd.testing.assert_frame_equal(
+                res_small.features,
+                res_large.features,
+                check_exact=False,
+                atol=1e-6,
+                rtol=1e-6,
+                obj=f"chunked vs unchunked build ({tbl_label}, {backend_kw['backend']})",
+            )
+
+            # Replay: chunk_size=7 vs chunk_size=10_000 AND single-row vs batch invariance
+            rep_small = apply_text_plan(res_small.plan, ex_eval, {"events": ev_tbl}, encode_chunk_size=7, **replay_kw)
+            rep_large = apply_text_plan(
+                res_large.plan, ex_eval, {"events": ev_tbl}, encode_chunk_size=10_000, **replay_kw
+            )
+            pd.testing.assert_frame_equal(
+                rep_small,
+                rep_large,
+                check_exact=False,
+                atol=1e-6,
+                rtol=1e-6,
+                obj=f"chunked vs unchunked replay ({tbl_label}, {backend_kw['backend']})",
+            )
+
+            # Single-row vs batch invariance across multi-event, 1-event (ent=35 -> idx=4), and 0-event (idx=-1)
+            for idx in (0, 4, len(ex_eval) - 2, len(ex_eval) - 1):
+                rep_one = apply_text_plan(
+                    res_small.plan, ex_eval.iloc[[idx]], {"events": ev_tbl}, encode_chunk_size=7, **replay_kw
+                )
+                pd.testing.assert_frame_equal(
+                    rep_small.iloc[[idx]].reset_index(drop=True),
+                    rep_one.reset_index(drop=True),
+                    check_exact=False,
+                    atol=1e-6,
+                    rtol=1e-6,
+                    obj=f"single vs batch ({tbl_label}, {backend_kw['backend']}, idx={idx})",
+                )
+
+
+
 

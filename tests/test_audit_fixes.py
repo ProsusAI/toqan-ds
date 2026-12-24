@@ -99,3 +99,46 @@ def test_event_sequence_target_name_filter_is_off_by_default(filter_on):
         config=EventSequenceConfig(filter_target_names=True) if filter_on else None,
     )
     assert ("outcome_code" in str(res.plan)) is not filter_on
+
+
+def test_wide_parent_categories_are_split_into_steps_with_identical_values(monkeypatch):
+    from toqan_ds.dfs import build_dfs_features
+
+    rng = np.random.default_rng(1)
+    n, m = 40, 400
+    items = pd.DataFrame({"iid": np.arange(50), "weight": rng.normal(size=50)})
+    for j in range(14):
+        items[f"cat{j:02d}"] = rng.choice(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"], 50)
+    tables = {
+        "users": pd.DataFrame({"uid": np.arange(n)}),
+        "items": items,
+        "orders": pd.DataFrame({
+            "oid": np.arange(m),
+            "uid": rng.integers(0, n, m),
+            "iid": rng.integers(0, 50, m),
+            "ts": pd.Timestamp("2024-01-01") + pd.to_timedelta(rng.integers(0, 120, m), "D"),
+        }),
+    }
+
+    def build():
+        return build_dfs_features(
+            pd.DataFrame({"row_id": np.arange(n), "uid": np.arange(n), "cutoff": pd.Timestamp("2024-06-01")}),
+            tables,
+            cutoff_column="cutoff",
+            time_columns={"orders": "ts"},
+            key_columns=["uid"],
+            train_count=n,
+            entity_table="users",
+            primary_keys={"users": "uid", "items": "iid", "orders": "oid"},
+            foreign_keys={"orders": {"uid": "users", "iid": "items"}},
+            max_features=None,
+            preset="v3",
+            threads=1,
+        )
+
+    split = build()
+    names = [name for name, _ in dfs_v3._compile_dfs_v3_steps(split.plan)[0]]
+    assert {"d0_0", "d0_0_c1", "d0_0_c2"} <= set(names)
+    assert {f"orders__items__last_cat{j:02d}" for j in range(14)} <= {*split.plan["kept_columns"], *split.dropped}
+    monkeypatch.setattr(dfs_v3, "V3_MAX_PARENT_CAT_COLS_PER_STEP", 100)
+    pd.testing.assert_frame_equal(split.features, build().features, rtol=1e-6)

@@ -83,6 +83,7 @@ V3_PEER_RANK_MAX_WINDOW_DAYS = 365
 V3_CUTOFF_BATCH_SIZE = 16
 V3_MAX_BATCH_EXAMPLE_ROWS = 400_000
 V3_MAX_AGG_NUM_COLS_PER_STEP = 24
+V3_MAX_PARENT_CAT_COLS_PER_STEP = 6
 V3_COMPACT_MAX_FEATURES = 80
 V3_FIXED_CUTOFF = "2000-01-01"
 V3_CORR_THRESHOLD = 0.98
@@ -2310,7 +2311,13 @@ def _compile_dfs_v3_steps(
                         d2_aggs.append(f"avg({p_val}) FILTER (WHERE {cond}) AS {_quote(wmean_nm)}")
                         d2_selects.append((wmean_nm, f"{d2}.{_quote(wmean_nm)}", True))
 
-            for c in pcats:
+            # Distinct counts and last values of strings are memory-heavy: split wide parents into
+            # several aggregation steps so one step stays within DuckDB's memory limit.
+            d2_steps: list[tuple[str, list[str], list[tuple[str, str, bool]]]] = [(d2, d2_aggs, d2_selects)]
+            for c_i, c in enumerate(pcats):
+                if c_i and c_i % V3_MAX_PARENT_CAT_COLS_PER_STEP == 0:
+                    d2, d2_aggs, d2_selects = f"d{idx}_{p_idx}_c{c_i // V3_MAX_PARENT_CAT_COLS_PER_STEP}", [], []
+                    d2_steps.append((d2, d2_aggs, d2_selects))
                 p_str = f"CAST(pt.{_quote(c)} AS VARCHAR)"
                 tie = _tie_expr(t_ref, k_ref, f"pt.{_quote(c)}")
                 nu_nm = f"{q}n_unique_{c}_life"
@@ -2322,7 +2329,9 @@ def _compile_dfs_v3_steps(
                     d2_aggs.append(f"arg_max({p_str}, {tie}) AS {_quote(last_nm)}")
                     d2_selects.append((last_nm, f"{d2}.{_quote(last_nm)}", False))
 
-            if d2_aggs:
+            for d2, d2_aggs, d2_selects in d2_steps:
+                if not d2_aggs:
+                    continue
                 steps.append((
                     d2,
                     "SELECT ex.row_id AS row_id,\n  "

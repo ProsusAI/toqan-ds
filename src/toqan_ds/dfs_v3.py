@@ -536,7 +536,7 @@ def _discover_b_extra_tables(
     profile_fn,
 ) -> list[dict[str, Any]]:
     """Discover timed tables E2 linking to sibling parent B without directly linking to entity A."""
-    scored: list[tuple[int, int, str, dict[str, Any]]] = []
+    scored: list[tuple[int, int, str, str, dict[str, Any]]] = []
     for ename in sorted(snap.spec.feature_tables()):
         if ename == parent_link_child or ename == parent_table or ename == entity_table:
             continue
@@ -549,18 +549,14 @@ def _discover_b_extra_tables(
             continue
         if not entity_table and entity_key in eframe.columns:
             continue
-        # Find FK link pointing to parent_table
-        b_link = None
-        for fk_col, target_tbl in sorted(espec.links.items()):
-            if target_tbl == parent_table:
-                b_link = fk_col
-                break
-        if b_link is None and parent_key in eframe.columns and parent_key != espec.time:
-            b_link = parent_key
-        if b_link is None:
+        # Every FK pointing to parent_table is its own path
+        b_links = [fk for fk, tgt in sorted(espec.links.items()) if tgt == parent_table]
+        if not b_links and parent_key in eframe.columns and parent_key != espec.time:
+            b_links = [parent_key]
+        if not b_links:
             continue
 
-        reserved = {c for c in (espec.key, espec.time, b_link, *espec.links) if c}
+        reserved = {c for c in (espec.key, espec.time, *b_links, *espec.links) if c}
         e_types = profile_fn(
             eframe,
             reserved=reserved,
@@ -573,16 +569,17 @@ def _discover_b_extra_tables(
             num_cols = _rank_numeric_columns(esub, raw_num_cols, limit=V3_MAX_E2_NUM_COLS)
         else:
             num_cols = raw_num_cols
-        entry = {
-            "table": ename,
-            "link": b_link,
-            "time": espec.time,
-            "numbers": num_cols,
-        }
-        scored.append((-len(num_cols), -len(eframe), ename, entry))
+        for b_link in b_links:
+            entry = {
+                "table": ename,
+                "link": b_link,
+                "time": espec.time,
+                "numbers": num_cols,
+            }
+            scored.append((-len(num_cols), -len(eframe), ename, b_link, entry))
 
-    scored.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [s[3] for s in scored[:V3_MAX_B_EXTRA_TABLES]]
+    scored.sort(key=lambda x: x[:4])
+    return [s[4] for s in scored[:V3_MAX_B_EXTRA_TABLES]]
 
 
 def _discover_static_graph_tables(
@@ -650,22 +647,19 @@ def _discover_static_graph_tables(
             # Find up to 2 timed event tables on target_tbl for strictly pre-cutoff neighbor activity
             nb_events: list[dict[str, Any]] = []
             if other_fk and target_tbl:
-                ev_scored: list[tuple[int, str, dict[str, Any]]] = []
+                ev_scored: list[tuple[int, str, str, dict[str, Any]]] = []
                 for ename in sorted(snap.spec.feature_tables()):
                     espec = snap.spec.tables[ename]
                     if espec.time is None or ename == target_tbl:
                         continue
                     eframe = snap.frames[ename]
-                    nb_link = next(
-                        (
-                            fk for fk, tgt in sorted(espec.links.items())
-                            if tgt == target_tbl and fk in eframe.columns and fk != espec.time
-                        ),
-                        None,
-                    )
-                    if nb_link is None:
+                    nb_links = [
+                        fk for fk, tgt in sorted(espec.links.items())
+                        if tgt == target_tbl and fk in eframe.columns and fk != espec.time
+                    ]
+                    if not nb_links:
                         continue
-                    reserved = {c for c in (espec.key, espec.time, nb_link, *espec.links) if c}
+                    reserved = {c for c in (espec.key, espec.time, *espec.links) if c}
                     e_types = profile_fn(
                         eframe,
                         reserved=reserved,
@@ -681,18 +675,20 @@ def _discover_static_graph_tables(
                             "is_int": top_enum["is_int"],
                             "values": top_enum["values"][:2],
                         }
-                    ev_scored.append((
-                        -len(eframe),
-                        ename,
-                        {
-                            "table": ename,
-                            "link": nb_link,
-                            "time": espec.time,
-                            "top_enum": top_enum,
-                        },
-                    ))
-                ev_scored.sort(key=lambda x: (x[0], x[1]))
-                nb_events = [e[2] for e in ev_scored[:V3_MAX_STATIC_GRAPH_EVENTS]]
+                    for nb_link in nb_links:
+                        ev_scored.append((
+                            -len(eframe),
+                            ename,
+                            nb_link,
+                            {
+                                "table": ename,
+                                "link": nb_link,
+                                "time": espec.time,
+                                "top_enum": top_enum,
+                            },
+                        ))
+                ev_scored.sort(key=lambda x: x[:3])
+                nb_events = [e[3] for e in ev_scored[:V3_MAX_STATIC_GRAPH_EVENTS]]
 
             graphs.append({
                 "table": gname,
@@ -2076,6 +2072,7 @@ def _compile_dfs_v3_steps(
 
             # 1b) Secondary 2-hop timed tables B <- E2 via A's last_B AND across ALL connected Bs
             extra_tables_list = list(pinfo.get("extra_tables", ()))
+            extra_table_counts = Counter(e2["table"] for e2 in extra_tables_list)
             need_all_b = (
                 bool(extra_tables_list and child.get("enable_e2_all", True))
                 or ((idx, p_idx) in hop3_needed_pairs)
@@ -2110,7 +2107,7 @@ def _compile_dfs_v3_steps(
                     f"WHERE a{idx}.__last_b_{p_idx} IS NOT NULL",
                 ))
                 joins.append((e2_cte, f"LEFT JOIN {e2_cte} ON {e2_cte}.row_id = ex.row_id"))
-                eq = f"{q}{e2_tbl}__"
+                eq = f"{q}{e2_tbl}__{e2['link']}__" if extra_table_counts[e2_tbl] > 1 else f"{q}{e2_tbl}__"
                 _add_select(f"{eq}e2_life_cnt", f"{e2_cte}.e2_life_cnt")
                 _add_select(f"{eq}e2_days_since_last", f"{e2_cte}.e2_dsl")
                 for k, col in enumerate(e2_nums):
@@ -2427,6 +2424,7 @@ def _compile_dfs_v3_steps(
             _add_select(f"{gp}n_unique_{other_fk}", f"coalesce(sg_deg_{g_idx}.n_uniq_nb, 0.0)")
 
         nb_events = list(gspec.get("neighbor_events", ()))
+        nb_table_counts = Counter(ev["table"] for ev in nb_events)
         if other_fk and nb_events:
             steps.append((
                 f"sg_sk_{g_idx}",
@@ -2493,7 +2491,7 @@ def _compile_dfs_v3_steps(
                     f"GROUP BY ex.row_id",
                 ))
                 joins.append((sga, f"LEFT JOIN {sga} ON {sga}.row_id = ex.row_id"))
-                ep = f"{gp}{ev_tbl}__"
+                ep = f"{gp}{ev_tbl}__{ev['link']}__" if nb_table_counts[ev_tbl] > 1 else f"{gp}{ev_tbl}__"
                 for col_a, suf in (
                     ("avg_life", "nb_mean_life"),
                     ("sum_life", "nb_sum_life"),

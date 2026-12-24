@@ -267,3 +267,79 @@ def test_dfs_peer_context_uses_its_own_link_and_lookup_table():
     count, avg, rel = (out[c].to_numpy(float) for c in want)
     assert np.isfinite(rel).any()
     np.testing.assert_allclose(rel, count / avg, rtol=1e-5)
+
+
+def test_dfs_two_hop_event_table_is_joined_through_every_foreign_key():
+    """users <- comments -> posts <- links(src, dst): both link columns get their own features."""
+    rng = np.random.default_rng(6)
+    n, p, m = 40, 50, 300
+    tables = {
+        "users": pd.DataFrame({"uid": np.arange(n)}),
+        "posts": pd.DataFrame({"pid": np.arange(p)}),
+        "comments": pd.DataFrame({
+            "cid": np.arange(m), "uid": rng.integers(0, n, m), "pid": rng.integers(0, p, m), "ts": _times(rng, m)
+        }),
+        "links": pd.DataFrame({
+            "lid": np.arange(m),
+            "src": rng.integers(0, p // 2, m),  # only the first half of posts ever appears as src
+            "dst": rng.integers(0, p, m),
+            "ts": _times(rng, m),
+        }),
+    }
+    ex = pd.DataFrame({"row_id": np.arange(n), "uid": np.arange(n), "cutoff": pd.Timestamp("2024-06-01")})
+    res = build_dfs_features(
+        ex,
+        tables,
+        cutoff_column="cutoff",
+        time_columns={"comments": "ts", "links": "ts"},
+        key_columns=["uid"],
+        train_count=n,
+        entity_table="users",
+        primary_keys={"users": "uid", "posts": "pid", "comments": "cid", "links": "lid"},
+        foreign_keys={
+            "comments": {"uid": "users", "pid": "posts"},
+            "links": {"src": "posts", "dst": "posts"},
+        },
+        max_features=None,
+        preset="v3",
+    )
+    want = [f"comments__posts__links__{fk}__e2all_sum_cnt" for fk in ("src", "dst")]
+    out = apply_dfs_plan({**res.plan, "kept_columns": want}, ex, tables)
+    visited = tables["comments"][["uid", "pid"]].drop_duplicates()
+    for fk, col in zip(("src", "dst"), want):
+        per_post = tables["links"][fk].value_counts()
+        expected = visited["pid"].map(per_post).fillna(0).groupby(visited["uid"]).sum()
+        np.testing.assert_allclose(out[col].fillna(0), ex["uid"].map(expected).fillna(0))
+
+
+def test_dfs_graph_neighbour_events_use_every_foreign_key():
+    rng = np.random.default_rng(7)
+    n, m = 40, 300
+    tables = {
+        "users": pd.DataFrame({"uid": np.arange(n)}),
+        "friends": pd.DataFrame({"a": rng.integers(0, n, 120), "b": rng.integers(0, n, 120)}),
+        "gifts": pd.DataFrame({
+            "gid": np.arange(m), "giver": rng.integers(0, n // 2, m), "taker": rng.integers(0, n, m), "ts": _times(rng, m)
+        }),
+    }
+    ex = pd.DataFrame({"row_id": np.arange(n), "uid": np.arange(n), "cutoff": pd.Timestamp("2024-06-01")})
+    res = build_dfs_features(
+        ex,
+        tables,
+        cutoff_column="cutoff",
+        time_columns={"gifts": "ts"},
+        key_columns=["uid"],
+        train_count=n,
+        entity_table="users",
+        primary_keys={"users": "uid", "friends": None, "gifts": "gid"},
+        foreign_keys={"friends": {"a": "users", "b": "users"}, "gifts": {"giver": "users", "taker": "users"}},
+        max_features=None,
+        preset="v3",
+    )
+    want = [f"graph__friends__a__gifts__{fk}__nb_sum_life" for fk in ("giver", "taker")]
+    out = apply_dfs_plan({**res.plan, "kept_columns": want}, ex, tables)
+    fr = tables["friends"]
+    for fk, col in zip(("giver", "taker"), want):
+        per_user = tables["gifts"][fk].value_counts()
+        expected = fr["b"].map(per_user).fillna(0).groupby(fr["a"]).sum()
+        np.testing.assert_allclose(out[col].fillna(0), ex["uid"].map(expected).fillna(0))

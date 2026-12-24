@@ -526,7 +526,7 @@ def test_causal_peer_rank_survives_10x_scale_drift():
         assert (high_rank - low_rank) > 0.65
 
 
-def test_dfs_v3_compiled_sql_uses_arrow_lambda_not_python_lambda():
+def test_dfs_v3_compiled_sql_uses_zero_lambdas():
     ex_train, ex_eval, tables = _make_peer_standing_dataset(n_entities=40)
     res = build_dfs_features(
         ex_train,
@@ -545,9 +545,10 @@ def test_dfs_v3_compiled_sql_uses_arrow_lambda_not_python_lambda():
     steps, final_sql, _ = dfs_v3._compile_dfs_v3_steps(res.plan)
     all_sql = "\n".join([*(sql for _, sql in steps), final_sql])
     assert re.search(r"\blambda\s+[A-Za-z_]\w*\s*:", all_sql, re.IGNORECASE) is None
-    assert "list_transform(" in all_sql
-    assert "->" in all_sql
-    # Verify compiled SQL with arrow lambda executes cleanly on eval rows
+    assert "list_transform(" not in all_sql
+    assert "->" not in all_sql
+    assert "list_median([" in all_sql
+    # Verify compiled zero-lambda SQL executes cleanly on eval rows
     out = apply_dfs_plan(res.plan, ex_eval.iloc[:10], tables)
     med_cols = [c for c in out.columns if c.endswith("median_gap_days")]
     assert med_cols and out[med_cols[0]].notna().any()
@@ -992,6 +993,275 @@ def test_chunked_dense_accumulation_matches_unchunked_and_single_row_invariance(
                     rtol=1e-6,
                     obj=f"single vs batch ({tbl_label}, {backend_kw['backend']}, idx={idx})",
                 )
+
+
+def test_zero_lambda_median_gap_days_exact_across_lengths():
+    """Zero-lambda list_median([...]) produces exact inter-event gap medians for lengths 0, 1, 2, 3, 5, 16."""
+    cutoff = pd.Timestamp("2024-06-01")
+    # Entity -> distinct age_days before cutoff (lengths 0, 1, 2, 3, 5, 16)
+    entity_ages: dict[int, list[float]] = {
+        0: [],
+        1: [10.0],
+        2: [4.0, 11.0],
+        3: [2.0, 5.0, 17.0],
+        5: [1.0, 3.0, 10.0, 12.0, 30.0],
+        16: [float(i * i + i) for i in range(1, 17)],
+    }
+    rows = []
+    ev_id = 0
+    for ent, ages in entity_ages.items():
+        for age in ages:
+            rows.append((ev_id, ent, cutoff - pd.Timedelta(days=age), float(age)))
+            ev_id += 1
+    events = pd.DataFrame(rows, columns=["ev_id", "ent_id", "ev_time", "val"])
+    entities = pd.DataFrame({"ent_id": list(entity_ages.keys())})
+    ex = pd.DataFrame({
+        "row_id": np.arange(len(entity_ages)),
+        "ent_id": list(entity_ages.keys()),
+        "cutoff": cutoff,
+    })
+    res = build_dfs_features(
+        ex,
+        {"entities": entities, "events": events},
+        cutoff_column="cutoff",
+        time_columns={"events": "ev_time"},
+        key_columns=["ent_id"],
+        primary_keys={"entities": "ent_id", "events": "ev_id"},
+        foreign_keys={"events": {"ent_id": "entities"}},
+        entity_table="entities",
+        train_count=len(ex),
+        preset="v3",
+        float32_output=False,
+        max_features=None,
+    )
+    med_col = "events__median_gap_days"
+    assert med_col in res.features.columns
+    by_ent = res.features.assign(ent_id=ex["ent_id"].to_numpy()).set_index("ent_id")[med_col]
+    for ent, ages in entity_ages.items():
+        got = by_ent.loc[ent]
+        if len(ages) < 2:
+            assert pd.isna(got), f"Expected NaN for length {len(ages)}, got {got}"
+        else:
+            expected = float(np.median(np.diff(sorted(ages))))
+            assert np.isclose(float(got), expected, atol=1e-9, rtol=1e-9), (ent, got, expected)
+
+
+def test_piecewise_quantile_rank_knot_tolerance_and_symmetry():
+    """1e-9 relative knot tolerance stabilizes 1-ULP tied knot perturbations and preserves exact symmetry."""
+    import duckdb
+
+    from toqan_ds.dfs_v3 import _sql_piecewise_quantile_rank
+
+    con = duckdb.connect(":memory:")
+    try:
+        expr_fwd = _sql_piecewise_quantile_rank("t.v", "t", "m", reverse=False)
+        expr_rev = _sql_piecewise_quantile_rank("t.v", "t", "m", reverse=True)
+
+        # Tied discrete knots [1, 1, 2, 2, 2] perturbed by ±1e-15 at u=2.0 must always return exact 0.700
+        perturbed_cases = [
+            (2.0, 1.0, 1.0, 2.0, 2.0, 2.0),
+            (2.0, 1.0, 1.0, 2.0 - 1e-15, 2.0 - 1e-15, 2.0),
+            (2.0, 1.0, 1.0, 2.0, 2.0, 2.0 + 1e-15),
+            (2.0, 1.0, 1.0, 2.0 - 4.44e-16, 2.0, 2.0 + 4.44e-16),
+        ]
+        for v, q10, q25, q50, q75, q90 in perturbed_cases:
+            got = con.execute(
+                f"SELECT {expr_fwd} FROM (SELECT ?::DOUBLE AS v, ?::DOUBLE AS q10_m, "
+                f"?::DOUBLE AS q25_m, ?::DOUBLE AS q50_m, ?::DOUBLE AS q75_m, ?::DOUBLE AS q90_m) t",
+                [v, q10, q25, q50, q75, q90],
+            ).fetchone()[0]
+            assert np.isclose(got, 0.700, atol=1e-12, rtol=0.0), (v, q10, q25, q50, q75, q90, got)
+
+        # All-tied knots with 1-ULP noise at u=2.0 must return exact 0.500
+        all_tied = con.execute(
+            f"SELECT {expr_fwd} FROM (SELECT 2.0::DOUBLE AS v, "
+            f"(2.0 - 1e-15)::DOUBLE AS q10_m, 2.0::DOUBLE AS q25_m, 2.0::DOUBLE AS q50_m, "
+            f"2.0::DOUBLE AS q75_m, (2.0 + 1e-15)::DOUBLE AS q90_m) t"
+        ).fetchone()[0]
+        assert np.isclose(all_tied, 0.5, atol=1e-12, rtol=0.0)
+
+        # Exact symmetry (fwd(v, q) + rev(v, q) == 1.0) & monotonicity across continuous and tied knots
+        for knots in (
+            (1.0, 1.0, 2.0 - 1e-15, 2.0 - 1e-15, 2.0),
+            (1.0, 1.0, 2.0, 2.0, 2.0 + 1e-15),
+            (0.0, 10.0, 25.0, 60.0, 100.0),
+        ):
+            grid = [-5.0, 0.0, 1.0, 1.5, 2.0 - 1e-15, 2.0, 2.0 + 1e-15, 10.0, 25.0, 60.0, 100.0, 150.0]
+            fwd_vals = []
+            for v in grid:
+                fwd, rev = con.execute(
+                    f"SELECT {expr_fwd}, {expr_rev} FROM (SELECT ?::DOUBLE AS v, ?::DOUBLE AS q10_m, "
+                    f"?::DOUBLE AS q25_m, ?::DOUBLE AS q50_m, ?::DOUBLE AS q75_m, ?::DOUBLE AS q90_m) t",
+                    [v, *knots],
+                ).fetchone()
+                assert 0.0 <= fwd <= 1.0 and 0.0 <= rev <= 1.0
+                assert np.isclose(fwd + rev, 1.0, atol=1e-12, rtol=0.0), (v, knots, fwd, rev)
+                fwd_vals.append(fwd)
+            assert all(a <= b + 1e-12 for a, b in zip(fwd_vals, fwd_vals[1:])), (knots, fwd_vals)
+    finally:
+        con.close()
+
+
+def test_filter_target_names_defaults_to_false():
+    """Stage 1: filter_target_names defaults to False in DFS and text features, and still filters when True."""
+    users = pd.DataFrame({
+        "uid": np.arange(40),
+        "target_distance": np.arange(40, dtype=float) ** 2,
+        "outcome_description": [f"documented historical result number {i}" for i in range(40)],
+    })
+    ex = users[["uid"]].assign(row_id=np.arange(40))
+    opts = dict(
+        cutoff_column=None,
+        time_columns={},
+        key_columns=["uid"],
+        train_count=40,
+        primary_keys={"users": "uid"},
+        entity_table="users",
+    )
+
+    # Default (no filter_target_names argument) must KEEP target-named columns
+    dfs_default = build_dfs_features(ex, {"users": users}, **opts)
+    txt_default = build_text_features(ex, {"users": users}, backend="tfidf", **opts)
+    assert "users__target_distance" in dfs_default.features.columns
+    assert bool(txt_default.plan["sources"])
+
+    # Explicit filter_target_names=True must STILL drop them
+    dfs_filtered = build_dfs_features(ex, {"users": users}, filter_target_names=True, **opts)
+    txt_filtered = build_text_features(ex, {"users": users}, backend="tfidf", filter_target_names=True, **opts)
+    assert "users__target_distance" not in dfs_filtered.features.columns
+    assert not txt_filtered.plan["sources"]
+
+
+def test_data_driven_peer_rank_and_cohort_selection_beats_alphabetical():
+    """Data-driven ranking picks informative columns/cohorts over alphabetically earlier constant/sparse ones."""
+    from toqan_ds.outcome_history import discover_cohort_paths
+
+    rng = np.random.default_rng(42)
+    n_ent = 80
+    n_ev = 800
+    base = pd.Timestamp("2023-01-01")
+    cutoff = base + pd.Timedelta(days=180)
+    ev_times = [base + pd.Timedelta(days=int(d)) for d in rng.integers(0, 175, size=n_ev)]
+    c_10 = np.full(n_ev, np.nan, dtype=np.float64)
+    c_10[:15] = rng.uniform(1.0, 10.0, size=15)  # 98% null sparse column
+    events = pd.DataFrame({
+        "ev_id": np.arange(n_ev),
+        "ent_id": rng.integers(0, n_ent, size=n_ev),
+        "ev_time": ev_times,
+        "c_1": np.full(n_ev, 5.0),  # constant column, alphabetically first
+        "c_10": c_10,  # sparse column, alphabetically second
+        "z_amount": rng.uniform(0.001, 0.009, size=n_ev),  # tiny scale but dense & informative
+        "z_score": rng.normal(0.0, 1.0, size=n_ev),  # dense & informative
+    })
+    entities = pd.DataFrame({"ent_id": np.arange(n_ent)})
+    ex = pd.DataFrame({
+        "row_id": np.arange(n_ent),
+        "ent_id": np.arange(n_ent),
+        "cutoff": cutoff,
+    })
+    res = build_dfs_features(
+        ex,
+        {"entities": entities, "events": events},
+        cutoff_column="cutoff",
+        time_columns={"events": "ev_time"},
+        key_columns=["ent_id"],
+        primary_keys={"entities": "ent_id", "events": "ev_id"},
+        foreign_keys={"events": {"ent_id": "entities"}},
+        entity_table="entities",
+        train_count=n_ent,
+        preset="v3",
+        max_features=None,
+    )
+    rank_num_cols = res.plan["children"][0]["peer_standing"]["rank_num_cols"]
+    assert set(rank_num_cols) == {"z_amount", "z_score"}, f"Expected informative cols, got {rank_num_cols}"
+
+    # Cohort cap ranking: informative shared cohort z_region beats alphabetically earlier constant/singleton cohorts
+    n_u = 60
+    users = pd.DataFrame({
+        "uid": np.arange(n_u),
+        "a_const_fk": np.zeros(n_u, dtype=int),
+        "b_singleton_fk": np.arange(n_u, dtype=int),
+        "c_sparse_fk": [i % 4 if i < 4 else np.nan for i in range(n_u)],
+        "z_region_fk": np.arange(n_u, dtype=int) % 5,
+    })
+    tbls = {
+        "users": users,
+        "a_const": pd.DataFrame({"id": [0]}),
+        "b_singleton": pd.DataFrame({"id": np.arange(n_u)}),
+        "c_sparse": pd.DataFrame({"id": np.arange(4)}),
+        "z_region": pd.DataFrame({"id": np.arange(5)}),
+    }
+    pks = {k: ("uid" if k == "users" else "id") for k in tbls}
+    fks = {
+        "users": {
+            "a_const_fk": "a_const",
+            "b_singleton_fk": "b_singleton",
+            "c_sparse_fk": "c_sparse",
+            "z_region_fk": "z_region",
+        }
+    }
+    top1 = discover_cohort_paths(tbls, entity_table="users", primary_keys=pks, foreign_keys=fks, max_cohorts=1)
+    assert len(top1) == 1 and top1[0].group_col == "z_region_fk", top1
+
+
+def test_text_default_max_sources_16_and_richness_ordering():
+    """Stage 1: DEFAULT_MAX_SOURCES == 16 and sources are ordered by (hop, -text_score, name)."""
+    from toqan_ds.text_features import DEFAULT_MAX_SOURCES, _discover_text_sources
+    from toqan_ds.world import Snapshot, infer_snapshot_spec
+
+    assert DEFAULT_MAX_SOURCES == 16
+
+    n = 60
+    base = pd.Timestamp("2024-01-01")
+    cutoff = pd.Timestamp("2024-04-01")
+    users = pd.DataFrame({
+        "uid": np.arange(n),
+        "bio": [f"registered member profile biography number {i} with interests" for i in range(n)],
+    })
+    # Child table 'aaa_short' is alphabetically first but short/lower coverage (~50% non-null, ~20 chars)
+    aaa_texts = [f"short item note {i:03d}" if i % 2 == 0 else None for i in range(n)]
+    aaa_short = pd.DataFrame({
+        "aid": np.arange(n),
+        "uid": np.arange(n),
+        "ts": [base + pd.Timedelta(days=i % 30) for i in range(n)],
+        "note": aaa_texts,
+    })
+    # Child table 'zzz_rich' is alphabetically last but 100% coverage & long rich natural-language text
+    zzz_rich = pd.DataFrame({
+        "zid": np.arange(n),
+        "uid": np.arange(n),
+        "ts": [base + pd.Timedelta(days=i % 30) for i in range(n)],
+        "review": [
+            f"detailed multi sentence customer experience review number {i} describing delivery speed "
+            f"product quality packaging condition and overall satisfaction in full detail"
+            for i in range(n)
+        ],
+    })
+    tables = {"users": users, "aaa_short": aaa_short, "zzz_rich": zzz_rich}
+    snap = Snapshot(
+        infer_snapshot_spec(
+            tables,
+            {"aaa_short": "ts", "zzz_rich": "ts"},
+            key_columns=["uid"],
+            primary_keys={"users": "uid", "aaa_short": "aid", "zzz_rich": "zid"},
+            foreign_keys={"aaa_short": {"uid": "users"}, "zzz_rich": {"uid": "users"}},
+        ),
+        tables,
+    )
+    sources = _discover_text_sources(
+        snap,
+        entity_key="uid",
+        entity_table="users",
+        last_train_cutoff=cutoff,
+        train_count=n,
+        max_sources=DEFAULT_MAX_SOURCES,
+        max_cols_per_table=6,
+        filter_target_names=False,
+    )
+    names = [s["name"] for s in sources]
+    assert names == ["users", "zzz_rich", "aaa_short"], f"Unexpected order: {names}"
+    assert [s["hop"] for s in sources] == [0, 1, 1]
+    assert sources[1]["text_score"] > sources[2]["text_score"]
 
 
 

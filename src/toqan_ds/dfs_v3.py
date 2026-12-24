@@ -428,6 +428,102 @@ def _detect_enum_columns(
     return [c[3] for c in candidates[:V3_MAX_ENUM_COLS]]
 
 
+def _rank_numeric_columns(
+    sub: pd.DataFrame,
+    cols: list[str],
+    *,
+    limit: int,
+) -> list[str]:
+    """Rank numeric columns by scale-invariant pre-cutoff informativeness (coverage, variance, non-mode, cardinality)."""
+    ordered = sorted(cols)
+    if limit <= 0 or not ordered:
+        return []
+    n_rows = len(sub)
+    if n_rows == 0:
+        return ordered[:limit]
+    log_cap = math.log1p(1000.0)
+    scored: list[tuple[int, float, float, str]] = []
+    for col in ordered:
+        if col not in sub.columns:
+            scored.append((0, 0.0, 0.0, col))
+            continue
+        vals = pd.to_numeric(sub[col], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+        fin = vals[np.isfinite(vals)]
+        n_fin = len(fin)
+        cov = float(n_fin) / float(n_rows)
+        if n_fin < 2:
+            scored.append((0, 0.0, -round(cov, 4), col))
+            continue
+        uniq, counts = np.unique(fin, return_counts=True)
+        n_uniq = int(len(uniq))
+        if n_uniq < 2:
+            scored.append((0, 0.0, -round(cov, 4), col))
+            continue
+        non_mode = 1.0 - float(counts.max()) / float(n_fin)
+        card_norm = math.log1p(min(n_uniq, 1000)) / log_cap
+        info_score = cov * non_mode * (0.5 + 0.5 * card_norm)
+        scored.append((-1, -round(info_score, 6), -round(cov, 4), col))
+    scored.sort()
+    return [c for _, _, _, c in scored[:limit]]
+
+
+def _rank_categorical_columns(
+    sub: pd.DataFrame,
+    cols: list[str],
+    *,
+    limit: int,
+) -> list[str]:
+    """Rank categorical columns by pre-cutoff coverage, non-mode fraction, and bounded cardinality."""
+    ordered = sorted(cols)
+    if limit <= 0 or not ordered:
+        return []
+    n_rows = len(sub)
+    if n_rows == 0:
+        return ordered[:limit]
+    log_cap = math.log1p(100.0)
+    scored: list[tuple[int, float, float, str]] = []
+    for col in ordered:
+        if col not in sub.columns:
+            scored.append((0, 0.0, 0.0, col))
+            continue
+        nonnull = sub[col].dropna()
+        n_valid = len(nonnull)
+        cov = float(n_valid) / float(n_rows)
+        if n_valid < 2:
+            scored.append((0, 0.0, -round(cov, 4), col))
+            continue
+        vc = nonnull.astype(str).value_counts()
+        n_uniq = int(len(vc))
+        if n_uniq < 2:
+            scored.append((0, 0.0, -round(cov, 4), col))
+            continue
+        non_mode = 1.0 - float(vc.iloc[0]) / float(n_valid)
+        uniq_ratio = float(n_uniq) / float(n_valid)
+        non_id = 1.0 - min(1.0, max(0.0, (uniq_ratio - 0.5) / 0.5))
+        card_norm = math.log1p(min(n_uniq, 100)) / log_cap
+        info_score = cov * non_mode * (0.3 + 0.7 * card_norm) * (0.2 + 0.8 * non_id)
+        scored.append((-1, -round(info_score, 6), -round(cov, 4), col))
+    scored.sort()
+    return [c for _, _, _, c in scored[:limit]]
+
+
+def _score_fk_column(sub: pd.DataFrame, col: str) -> tuple[bool, float, float]:
+    """Return ``(is_non_constant, coverage, non_mode_fraction)`` for an FK column on a pre-cutoff slice."""
+    n_rows = len(sub)
+    if n_rows == 0 or col not in sub.columns:
+        return False, 0.0, 0.0
+    nonnull = sub[col].dropna()
+    n_valid = len(nonnull)
+    cov = float(n_valid) / float(n_rows)
+    if n_valid < 2:
+        return False, cov, 0.0
+    vc = nonnull.value_counts()
+    if len(vc) < 2:
+        return False, cov, 0.0
+    non_mode = 1.0 - float(vc.iloc[0]) / float(n_valid)
+    return True, cov, non_mode
+
+
 def _discover_b_extra_tables(
     snap: Snapshot,
     *,
@@ -471,7 +567,12 @@ def _discover_b_extra_tables(
             time_col=espec.time,
             cutoff=last_train_cutoff,
         )
-        num_cols = sorted(c for c, k in e_types.items() if k == "number")[:V3_MAX_E2_NUM_COLS]
+        raw_num_cols = sorted(c for c, k in e_types.items() if k == "number")
+        if len(raw_num_cols) > V3_MAX_E2_NUM_COLS:
+            esub = _sample_pre_cutoff(eframe, espec.time, last_train_cutoff, max_rows=50_000)
+            num_cols = _rank_numeric_columns(esub, raw_num_cols, limit=V3_MAX_E2_NUM_COLS)
+        else:
+            num_cols = raw_num_cols
         entry = {
             "table": ename,
             "link": b_link,
@@ -511,12 +612,41 @@ def _discover_static_graph_tables(
         ]
         if not ent_fks:
             continue
+        gsub = _sample_pre_cutoff(gframe, gspec.time, last_train_cutoff, max_rows=50_000) if len(gspec.links) > 2 else None
         for ent_fk in ent_fks:
             other_fks = [
                 (fk, tgt) for fk, tgt in sorted(gspec.links.items())
                 if fk != ent_fk and fk in gframe.columns and tgt in snap.spec.tables
             ]
-            other_fk, target_tbl = other_fks[0] if other_fks else (None, None)
+            if len(other_fks) > 1:
+                fk_scored: list[tuple[int, int, float, int, str, str]] = []
+                sample_df = gsub if gsub is not None else _sample_pre_cutoff(gframe, gspec.time, last_train_cutoff, max_rows=50_000)
+                for fk, tgt in other_fks:
+                    is_var, fk_cov, fk_non_mode = _score_fk_column(sample_df, fk)
+                    n_timed = sum(
+                        1
+                        for ename in snap.spec.feature_tables()
+                        if ename != tgt
+                        and snap.spec.tables[ename].time is not None
+                        and any(
+                            efk in snap.frames[ename].columns
+                            and efk != snap.spec.tables[ename].time
+                            and etgt == tgt
+                            for efk, etgt in snap.spec.tables[ename].links.items()
+                        )
+                    )
+                    fk_scored.append((
+                        -int(is_var and fk_cov > 0.0),
+                        -int(n_timed > 0),
+                        -round(fk_cov * (0.5 + 0.5 * fk_non_mode), 6),
+                        -n_timed,
+                        fk,
+                        tgt,
+                    ))
+                fk_scored.sort()
+                other_fk, target_tbl = fk_scored[0][4], fk_scored[0][5]
+            else:
+                other_fk, target_tbl = other_fks[0] if other_fks else (None, None)
             # Find up to 2 timed event tables on target_tbl for strictly pre-cutoff neighbor activity
             nb_events: list[dict[str, Any]] = []
             if other_fk and target_tbl:
@@ -582,6 +712,8 @@ def _discover_hop3_specs(
     snap: Snapshot,
     children_plan: list[dict[str, Any]],
     entity_table: str | None,
+    *,
+    last_train_cutoff: pd.Timestamp | None = None,
 ) -> list[dict[str, Any]]:
     """Discover 3-hop bridge-sibling target profiles (A <- Bridge -> B <- Bridge -> A' <- TargetE).
 
@@ -590,7 +722,7 @@ def _discover_hop3_specs(
     if len(children_plan) < 2:
         return []
     # Candidate target child tables E on A (prefer numeric-rich non-entity timed child tables)
-    target_scored: list[tuple[int, int, str, dict[str, Any]]] = []
+    target_scored: list[tuple[int, int, str, str, dict[str, Any]]] = []
     for ch in children_plan:
         tname = ch["table"]
         if entity_table and tname == entity_table:
@@ -598,7 +730,12 @@ def _discover_hop3_specs(
         n_rows = len(snap.frames[tname])
         if n_rows > V3_MAX_3HOP_TARGET_ROWS:
             continue
-        num_cols = sorted(c for c, k in ch["columns"].items() if k == "number")[:V3_MAX_3HOP_NUM_COLS]
+        raw_num_cols = sorted(c for c, k in ch["columns"].items() if k == "number")
+        if len(raw_num_cols) > V3_MAX_3HOP_NUM_COLS:
+            tsub = _sample_pre_cutoff(snap.frames[tname], ch["time"], last_train_cutoff, max_rows=50_000)
+            num_cols = _rank_numeric_columns(tsub, raw_num_cols, limit=V3_MAX_3HOP_NUM_COLS)
+        else:
+            num_cols = raw_num_cols
         # Skip pure 1-to-1 metadata tables with 0 numerics unless they are sparse outcome tables
         if not num_cols and n_rows == 0:
             continue
@@ -730,33 +867,42 @@ def _sql_piecewise_quantile_rank(
     else:
         u = f"CAST(({v_expr}) AS DOUBLE)"
         a1, a2, a3, a4, a5 = q10, q25, q50, q75, q90
-    step_lo = f"GREATEST({a2} - {a1}, ({a5} - {a1}) * 0.25, 1e-9)"
-    step_hi = f"GREATEST({a5} - {a4}, ({a5} - {a1}) * 0.25, 1e-9)"
+    tol = f"GREATEST(ABS({a5} - {a1}), ABS({a3}), 1.0) * 1e-9"
+    step_lo = f"GREATEST({a2} - {a1}, ({a5} - {a1}) * 0.25, {tol})"
+    step_hi = f"GREATEST({a5} - {a4}, ({a5} - {a1}) * 0.25, {tol})"
+
+    def _interp(p_lo: str, span: str, lo: str, hi: str, *, degenerate: str) -> str:
+        return (
+            f"CASE WHEN ({hi} - {lo}) <= {tol} THEN {degenerate} "
+            f"ELSE {p_lo} + {span} * LEAST(1.0, GREATEST(0.0, ({u} - {lo}) / ({hi} - {lo}))) END"
+        )
+
     lower_bound = (
         f"(CASE "
-        f"WHEN {u} <= {a1} THEN 0.10 "
-        f"WHEN {u} <= {a2} THEN 0.10 + 0.15 * ({u} - {a1}) / NULLIF({a2} - {a1}, 0.0) "
-        f"WHEN {u} <= {a3} THEN 0.25 + 0.25 * ({u} - {a2}) / NULLIF({a3} - {a2}, 0.0) "
-        f"WHEN {u} <= {a4} THEN 0.50 + 0.25 * ({u} - {a3}) / NULLIF({a4} - {a3}, 0.0) "
-        f"ELSE 0.75 + 0.15 * ({u} - {a4}) / NULLIF({a5} - {a4}, 0.0) "
+        f"WHEN {u} <= {a1} + {tol} THEN 0.10 "
+        f"WHEN {u} <= {a2} + {tol} THEN {_interp('0.10', '0.15', a1, a2, degenerate='0.10')} "
+        f"WHEN {u} <= {a3} + {tol} THEN {_interp('0.25', '0.25', a2, a3, degenerate='0.25')} "
+        f"WHEN {u} <= {a4} + {tol} THEN {_interp('0.50', '0.25', a3, a4, degenerate='0.50')} "
+        f"ELSE {_interp('0.75', '0.15', a4, a5, degenerate='0.75')} "
         f"END)"
     )
     upper_bound = (
         f"(CASE "
-        f"WHEN {u} >= {a5} THEN 0.90 "
-        f"WHEN {u} >= {a4} THEN 0.75 + 0.15 * ({u} - {a4}) / NULLIF({a5} - {a4}, 0.0) "
-        f"WHEN {u} >= {a3} THEN 0.50 + 0.25 * ({u} - {a3}) / NULLIF({a4} - {a3}, 0.0) "
-        f"WHEN {u} >= {a2} THEN 0.25 + 0.25 * ({u} - {a2}) / NULLIF({a3} - {a2}, 0.0) "
-        f"ELSE 0.10 + 0.15 * ({u} - {a1}) / NULLIF({a2} - {a1}, 0.0) "
+        f"WHEN {u} >= {a5} - {tol} THEN 0.90 "
+        f"WHEN {u} >= {a4} - {tol} THEN {_interp('0.75', '0.15', a4, a5, degenerate='0.90')} "
+        f"WHEN {u} >= {a3} - {tol} THEN {_interp('0.50', '0.25', a3, a4, degenerate='0.75')} "
+        f"WHEN {u} >= {a2} - {tol} THEN {_interp('0.25', '0.25', a2, a3, degenerate='0.50')} "
+        f"ELSE {_interp('0.10', '0.15', a1, a2, degenerate='0.25')} "
         f"END)"
     )
     return (
         f"(CASE "
         f"WHEN {a3} IS NULL THEN NULL "
         f"WHEN ({v_expr}) IS NULL THEN {null_val} "
-        f"WHEN {a5} <= {a1} THEN (CASE WHEN {u} < {a1} THEN 0.0 WHEN {u} > {a5} THEN 1.0 ELSE 0.5 END) "
-        f"WHEN {u} < {a1} THEN 0.10 / (1.0 + ({a1} - {u}) / {step_lo}) "
-        f"WHEN {u} > {a5} THEN 1.0 - 0.10 / (1.0 + ({u} - {a5}) / {step_hi}) "
+        f"WHEN ({a5} - {a1}) <= {tol} THEN "
+        f"(CASE WHEN {u} < {a1} - {tol} THEN 0.0 WHEN {u} > {a5} + {tol} THEN 1.0 ELSE 0.5 END) "
+        f"WHEN {u} < {a1} - {tol} THEN 0.10 / (1.0 + ({a1} - {u}) / {step_lo}) "
+        f"WHEN {u} > {a5} + {tol} THEN 1.0 - 0.10 / (1.0 + ({u} - {a5}) / {step_hi}) "
         f"ELSE 0.5 * ({lower_bound} + {upper_bound}) "
         f"END)"
     )
@@ -1593,12 +1739,13 @@ def _compile_dfs_v3_steps(
                 f"CASE WHEN len({top5}) >= {k_pos} THEN {top5}[{k_pos}] END",
             )
 
-        # Distinct-timestamp inter-event gaps (P1)
+        # Distinct-timestamp inter-event gaps (P1, zero SQL lambdas for DuckDB 1.2/1.5/2.0+ compatibility)
         dtop = f"a{idx}.__dtop_age"
-        med_gap_expr = (
-            f"CASE WHEN len({dtop}) >= 2 THEN "
-            f"list_median(list_transform(range(1, len({dtop})), i -> {dtop}[i + 1] - {dtop}[i])) END"
+        gap_elems = ", ".join(
+            f"CASE WHEN len({dtop}) >= {k} THEN ({dtop}[{k}] - {dtop}[{k - 1}]) END"
+            for k in range(2, 17)
         )
+        med_gap_expr = f"CASE WHEN len({dtop}) >= 2 THEN list_median([{gap_elems}]) END"
         last_gap_expr = f"CASE WHEN len({dtop}) >= 2 THEN ({dtop}[2] - {dtop}[1]) END"
         older_gap_expr = (
             f"CASE WHEN len({dtop}) >= 3 THEN "
@@ -3153,11 +3300,11 @@ def build_dfs_v3_features(
         csub = _sample_pre_cutoff(cframe, tspec.time, last_train_cutoff, max_rows=100_000)
         num_cands = [c for c, k in col_types.items() if k == "number"]
         num_cov = {c: float(csub[c].notna().mean()) if len(csub) > 0 else 0.0 for c in num_cands}
-        bp_num_cols = sorted(num_cands, key=lambda c: (-round(num_cov[c], 2), c))[:V3_MAX_BP_NUM_COLS]
+        bp_num_cols = _rank_numeric_columns(csub, num_cands, limit=V3_MAX_BP_NUM_COLS)
         mnar_num_cols = sorted(c for c in num_cands if 0.01 <= (1.0 - num_cov[c]) <= 0.99)
         enum_cols = _detect_enum_columns(csub, col_types)
 
-        parents_plan: list[dict[str, Any]] = []
+        parents_scored: list[tuple[int, float, float, str, str, dict[str, Any]]] = []
         for other_link, pname in sorted(tspec.links.items()):
             if other_link == link:
                 continue
@@ -3172,21 +3319,18 @@ def build_dfs_v3_features(
                 cutoff=last_train_cutoff if pspec.time else None,
             )
             p_nums_all = sorted(c for c, k in p_types.items() if k == "number")
+            p_cats_all = sorted(c for c, k in p_types.items() if k == "category")
+            psub: pd.DataFrame | None = None
+            if len(p_nums_all) > V3_MAX_PARENT_NUM_COLS or len(p_cats_all) > V3_MAX_PARENT_CAT_COLS:
+                psub = _sample_pre_cutoff(snap.frames[pname], pspec.time, last_train_cutoff, max_rows=50_000)
             if len(p_nums_all) > V3_MAX_PARENT_NUM_COLS:
-                pframe = snap.frames[pname]
-                psub = _sample_pre_cutoff(pframe, pspec.time, last_train_cutoff, max_rows=50_000)
-                p_scored = []
-                for pc in p_nums_all:
-                    vals = pd.to_numeric(psub[pc], errors="coerce").to_numpy(dtype=np.float64)
-                    fin = vals[np.isfinite(vals)]
-                    cov_p = float(len(fin)) / float(max(1, len(psub)))
-                    std_p = float(np.std(fin)) if len(fin) > 1 else 0.0
-                    p_scored.append((-round(cov_p, 2), -(1 if std_p > 1e-12 else 0), -std_p, pc))
-                p_scored.sort()
-                p_nums = [x[3] for x in p_scored[:V3_MAX_PARENT_NUM_COLS]]
+                p_nums = _rank_numeric_columns(psub, p_nums_all, limit=V3_MAX_PARENT_NUM_COLS)
             else:
                 p_nums = p_nums_all
-            p_cats = sorted(c for c, k in p_types.items() if k == "category")[:V3_MAX_PARENT_CAT_COLS]
+            if len(p_cats_all) > V3_MAX_PARENT_CAT_COLS:
+                p_cats = _rank_categorical_columns(psub, p_cats_all, limit=V3_MAX_PARENT_CAT_COLS)
+            else:
+                p_cats = p_cats_all
             extra_tables = _discover_b_extra_tables(
                 snap,
                 entity_key=entity_key,
@@ -3197,19 +3341,29 @@ def build_dfs_v3_features(
                 last_train_cutoff=last_train_cutoff,
                 profile_fn=profile_fn,
             )
-            parents_plan.append({
-                "link": other_link,
-                "table": pname,
-                "key": pspec.key,
-                "time": pspec.time,
-                "numbers": p_nums,
-                "categories": p_cats,
-                "extra_tables": extra_tables,
-            })
-            if len(parents_plan) >= V3_MAX_SIBLING_FKS:
-                break
+            fk_var, fk_cov, fk_non_mode = _score_fk_column(csub, other_link)
+            p_richness = len(p_nums) + len(p_cats) + len(extra_tables)
+            fk_score = fk_cov * (0.5 + 0.5 * fk_non_mode) * (1.0 + 0.1 * min(p_richness, 20))
+            parents_scored.append((
+                -int(fk_var and fk_cov > 0.0),
+                -round(fk_score, 6),
+                -round(fk_cov, 4),
+                other_link,
+                pname,
+                {
+                    "link": other_link,
+                    "table": pname,
+                    "key": pspec.key,
+                    "time": pspec.time,
+                    "numbers": p_nums,
+                    "categories": p_cats,
+                    "extra_tables": extra_tables,
+                },
+            ))
+        parents_scored.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
+        parents_plan: list[dict[str, Any]] = [p[5] for p in parents_scored[:V3_MAX_SIBLING_FKS]]
 
-        rank_num_cols = sorted(num_cands)[:2]
+        rank_num_cols = _rank_numeric_columns(csub, num_cands, limit=2)
         peer_standing = _build_child_peer_standing_spec(
             cframe,
             link,
@@ -3237,7 +3391,7 @@ def build_dfs_v3_features(
         })
 
     hop3_specs = (
-        _discover_hop3_specs(snap, children_plan, entity_table)
+        _discover_hop3_specs(snap, children_plan, entity_table, last_train_cutoff=last_train_cutoff)
         if int(train_count) <= 500_000
         else []
     )

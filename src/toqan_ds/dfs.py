@@ -43,6 +43,8 @@ from pandas.api.types import is_bool_dtype, is_datetime64_any_dtype, is_numeric_
 
 from .dfs_v3 import (
     V3_COMPACT_MAX_FEATURES,
+    _rank_categorical_columns,
+    _sample_pre_cutoff,
     apply_dfs_v3_plan,
     build_dfs_v3_features,
 )
@@ -144,7 +146,7 @@ def _profile_table_columns(
     reserved: set[str],
     time_col: str | None,
     cutoff: pd.Timestamp | None,
-    filter_target_names: bool = True,
+    filter_target_names: bool = False,
 ) -> dict[str, str]:
     """Infer column types (number/boolean/category/id/date/list) strictly on training-world rows."""
     if time_col and cutoff is not None and time_col in frame.columns:
@@ -1382,11 +1384,11 @@ def build_dfs_features(
     memory_limit: str | None = None,
     temp_directory: str | os.PathLike[str] | None = None,
     float32_output: bool | None = None,
-    filter_target_names: bool = True,
+    filter_target_names: bool = False,
 ) -> DfsBuildResult:
     """Fit a point-in-time DuckDB DFS plan on training rows and compute features for ``examples``.
 
-    Disable ``filter_target_names`` only when targets are isolated from feature tables.
+    Set ``filter_target_names=True`` if feature tables may contain in-place target/label columns.
 
     Supported presets:
     - ``preset="v3"`` (default in ``v0.1.0``): schema-driven DuckDB DFS v3+ engine (multi-scale
@@ -1540,7 +1542,17 @@ def build_dfs_features(
                 filter_target_names=filter_target_names,
             )
             p_nums = sorted(c for c, k in p_types.items() if k == "number")
-            p_cats = sorted(c for c, k in p_types.items() if k == "category")[:MAX_PARENT_CAT_COLS]
+            p_cats_all = sorted(c for c, k in p_types.items() if k == "category")
+            if len(p_cats_all) > MAX_PARENT_CAT_COLS:
+                psub = _sample_pre_cutoff(
+                    snap.frames[pname],
+                    pspec.time,
+                    last_train_cutoff if pspec.time else None,
+                    max_rows=50_000,
+                )
+                p_cats = _rank_categorical_columns(psub, p_cats_all, limit=MAX_PARENT_CAT_COLS)
+            else:
+                p_cats = p_cats_all
             parents_plan.append({
                 "link": other_link,
                 "table": pname,

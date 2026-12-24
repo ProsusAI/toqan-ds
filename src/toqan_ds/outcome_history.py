@@ -204,6 +204,8 @@ def discover_cohort_paths(
     primary_keys: dict[str, str | None] | None,
     foreign_keys: dict[str, dict[str, str]] | None,
     max_cohorts: int = DEFAULT_MAX_COHORTS,
+    time_columns: dict[str, str] | None = None,
+    cutoff: pd.Timestamp | str | None = None,
 ) -> list[CohortPath]:
     """Discover all schema-declared FK peer cohort paths for ``entity_table``.
 
@@ -211,15 +213,43 @@ def discover_cohort_paths(
     - Direct parent FKs on ``entity_table``: ``(entity_table, root_pk, fk_col, parent_table)``.
     - Bridge/event tables with an incoming FK to ``entity_table`` and another FK to any
       table with a primary key: ``(bridge_table, incoming_fk, other_fk, other_table)``.
+
+    When more than ``max_cohorts`` paths exist, ranks candidates strictly on pre-cutoff
+    rows by non-null coverage, non-mode fraction, and shared-peer fraction (with table
+    and column names only as final deterministic tie-breakers).
     """
-    if not entity_table or entity_table not in tables or not foreign_keys:
+    if not entity_table or entity_table not in tables or not foreign_keys or int(max_cohorts) <= 0:
         return []
     pks = primary_keys or {}
     root_pk = pks.get(entity_table)
     if not root_pk or root_pk not in tables[entity_table].columns:
         return []
 
-    paths: list[CohortPath] = []
+    tcols = time_columns or {}
+    cutoff_ts = _coerce_cutoff(cutoff)
+    sample_cache: dict[str, pd.DataFrame] = {}
+
+    def _pre_cutoff_sample(tname: str) -> pd.DataFrame:
+        if tname in sample_cache:
+            return sample_cache[tname]
+        df = tables[tname]
+        tcol = tcols.get(tname)
+        if tcol and cutoff_ts is not None and tcol in df.columns:
+            tser = _to_naive_timestamps(df[tcol])
+            idx = np.flatnonzero((tser < cutoff_ts).to_numpy(dtype=bool, na_value=False))
+            if len(idx) > 50_000:
+                step = max(1, len(idx) // 50_000)
+                idx = idx[::step][:50_000]
+            sub = df if len(idx) == len(df) else df.iloc[idx]
+        elif len(df) > 50_000:
+            step = max(1, len(df) // 50_000)
+            sub = df.iloc[::step].head(50_000)
+        else:
+            sub = df
+        sample_cache[tname] = sub
+        return sub
+
+    scored: list[tuple[int, float, float, str, str, str, str, CohortPath]] = []
     seen_stems: set[str] = set()
 
     for tname in sorted(tables.keys()):
@@ -249,18 +279,47 @@ def discover_cohort_paths(
                     stem = f"{base_stem}_{suffix}"
                     suffix += 1
                 seen_stems.add(stem)
-                paths.append(
-                    CohortPath(
-                        table=tname,
-                        entity_col=ent_col,
-                        group_col=grp_col,
-                        group_table=grp_tbl,
-                        stem=stem,
-                    )
+                cpath = CohortPath(
+                    table=tname,
+                    entity_col=ent_col,
+                    group_col=grp_col,
+                    group_table=grp_tbl,
+                    stem=stem,
                 )
-                if len(paths) >= int(max_cohorts):
-                    return paths
-    return paths
+                sub = _pre_cutoff_sample(tname)
+                n_rows = len(sub)
+                is_useful = False
+                cov = 0.0
+                score = 0.0
+                if n_rows > 0:
+                    valid_mask = sub[ent_col].notna() & sub[grp_col].notna()
+                    n_valid = int(valid_mask.sum())
+                    cov = float(n_valid) / float(n_rows)
+                    if n_valid >= 2:
+                        g_ser = sub.loc[valid_mask, grp_col]
+                        e_ser = sub.loc[valid_mask, ent_col]
+                        vc = g_ser.value_counts()
+                        n_groups = int(len(vc))
+                        n_ents = int(e_ser.nunique(dropna=True))
+                        if n_groups >= 2 and n_ents >= 2:
+                            non_mode = 1.0 - float(vc.iloc[0]) / float(n_valid)
+                            shared_frac = float(vc[vc >= 2].sum()) / float(n_valid)
+                            is_useful = shared_frac > 0.0
+                            direct_bonus = 1.0 if tname == entity_table else 0.95
+                            score = cov * non_mode * shared_frac * direct_bonus
+                scored.append((
+                    -int(is_useful),
+                    -round(score, 6),
+                    -round(cov, 4),
+                    tname,
+                    ent_col,
+                    grp_col,
+                    stem,
+                    cpath,
+                ))
+
+    scored.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4], x[5], x[6]))
+    return [x[7] for x in scored[: int(max_cohorts)]]
 
 
 def _open_duckdb(
@@ -784,6 +843,12 @@ def build_outcome_history_features(
     cutoff_ts = _coerce_cutoff(visible_cutoff)
     lbl_tcol = str(label_time_col or cutoff_column)
 
+    cohort_cutoff = cutoff_ts
+    if cohort_cutoff is None and len(label_history) > 0 and lbl_tcol in label_history.columns:
+        lbl_ts = _to_naive_timestamps(label_history[lbl_tcol]).dropna()
+        if len(lbl_ts) > 0:
+            cohort_cutoff = pd.Timestamp(lbl_ts.max())
+
     cohorts = (
         discover_cohort_paths(
             tables,
@@ -791,6 +856,8 @@ def build_outcome_history_features(
             primary_keys=primary_keys,
             foreign_keys=foreign_keys,
             max_cohorts=max_cohorts,
+            time_columns=time_columns,
+            cutoff=cohort_cutoff,
         )
         if td is not None
         else []

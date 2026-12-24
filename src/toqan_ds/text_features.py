@@ -72,7 +72,7 @@ DEFAULT_TEXT_SVD_COMPONENTS = 16
 DEFAULT_DECAY_TAU_DAYS = 30.0
 DEFAULT_MAX_CHARS = 768
 DEFAULT_MAX_COLS_PER_TABLE = 6
-DEFAULT_MAX_SOURCES = 8
+DEFAULT_MAX_SOURCES = 16
 DEFAULT_MAX_CHILD_EVENTS_PER_ROW = 32
 DEFAULT_MAX_UNIQUE_TEXTS = 150_000
 DEFAULT_ENCODE_CHUNK_SIZE = 4096
@@ -245,7 +245,7 @@ def resolve_text_prefix(
     return ""
 
 
-def detect_text_columns(
+def _detect_text_columns_scored(
     frame: pd.DataFrame,
     *,
     reserved: set[str],
@@ -255,15 +255,9 @@ def detect_text_columns(
     min_multiword_ratio: float = 0.25,
     min_unique: int = 20,
     max_cols: int = DEFAULT_MAX_COLS_PER_TABLE,
-    filter_target_names: bool = True,
-) -> list[str]:
-    """Schema-driven detection of genuine natural-language free-text columns.
-
-    Rejects numeric/boolean/date/nested columns, IDs/hashes/UUIDs, pure URLs, and
-    low-cardinality enums (already modeled as categoricals by DFS). Supports both
-    space-delimited languages and space-less Unicode scripts (CJK, Japanese, Korean,
-    Thai, Indic, Arabic, etc.).
-    """
+    filter_target_names: bool = False,
+) -> list[tuple[str, float]]:
+    """Detect natural-language free-text columns and return ``[(column, richness_score), ...]``."""
     if len(frame) == 0:
         return []
     if time_col and cutoff is not None and time_col in frame.columns:
@@ -337,11 +331,46 @@ def detect_text_columns(
             continue
         # Score favors informative text length, multi-word/script richness, and good coverage
         richness = max(multiword, non_latin_frac)
-        score = coverage * np.log1p(min(mean_len, 400.0)) * (0.5 + richness)
+        score = float(coverage * np.log1p(min(mean_len, 400.0)) * (0.5 + richness))
         scored.append((-score, str(col)))
 
     scored.sort()
-    return [col for _, col in scored[:max_cols]]
+    return [(col, float(-neg_score)) for neg_score, col in scored[:max_cols]]
+
+
+def detect_text_columns(
+    frame: pd.DataFrame,
+    *,
+    reserved: set[str],
+    time_col: str | None = None,
+    cutoff: pd.Timestamp | None = None,
+    min_mean_chars: float = 18.0,
+    min_multiword_ratio: float = 0.25,
+    min_unique: int = 20,
+    max_cols: int = DEFAULT_MAX_COLS_PER_TABLE,
+    filter_target_names: bool = False,
+) -> list[str]:
+    """Schema-driven detection of genuine natural-language free-text columns.
+
+    Rejects numeric/boolean/date/nested columns, IDs/hashes/UUIDs, pure URLs, and
+    low-cardinality enums (already modeled as categoricals by DFS). Supports both
+    space-delimited languages and space-less Unicode scripts (CJK, Japanese, Korean,
+    Thai, Indic, Arabic, etc.).
+    """
+    return [
+        col
+        for col, _ in _detect_text_columns_scored(
+            frame,
+            reserved=reserved,
+            time_col=time_col,
+            cutoff=cutoff,
+            min_mean_chars=min_mean_chars,
+            min_multiword_ratio=min_multiword_ratio,
+            min_unique=min_unique,
+            max_cols=max_cols,
+            filter_target_names=filter_target_names,
+        )
+    ]
 
 
 def _resolve_backend(backend: str, *, has_encode_fn: bool = False) -> str:
@@ -537,7 +566,7 @@ def _discover_text_sources(
     train_count: int,
     max_sources: int,
     max_cols_per_table: int,
-    filter_target_names: bool,
+    filter_target_names: bool = False,
     min_mean_chars: float = 18.0,
     min_multiword_ratio: float = 0.25,
     min_unique: int = 20,
@@ -563,7 +592,7 @@ def _discover_text_sources(
         if ekey not in snap.frames[ename].columns:
             continue
         reserved = {c for c in (tspec.key, tspec.time, *tspec.links) if c}
-        tcols = detect_text_columns(
+        tcols_scored = _detect_text_columns_scored(
             snap.frames[ename],
             reserved=reserved,
             time_col=tspec.time,
@@ -574,15 +603,16 @@ def _discover_text_sources(
             max_cols=max_cols_per_table,
             filter_target_names=filter_target_names,
         )
-        if tcols:
+        if tcols_scored:
             sources.append({
                 "kind": "entity",
                 "name": str(ename),
                 "table": str(ename),
                 "key": str(ekey),
                 "time": str(tspec.time) if tspec.time is not None else None,
-                "columns": [str(c) for c in tcols],
-                "priority": 0,
+                "columns": [str(c) for c, _ in tcols_scored],
+                "hop": 0,
+                "text_score": float(sum(sc for _, sc in tcols_scored)),
             })
             seen_keys.add(("entity", ename))
 
@@ -606,7 +636,7 @@ def _discover_text_sources(
         for link in matched_links:
             # 1-hop child text
             reserved = {c for c in (tspec.key, tspec.time, link, *tspec.links) if c}
-            c_tcols = detect_text_columns(
+            c_tcols_scored = _detect_text_columns_scored(
                 frame,
                 reserved=reserved,
                 time_col=tspec.time,
@@ -617,16 +647,17 @@ def _discover_text_sources(
                 max_cols=max_cols_per_table,
                 filter_target_names=filter_target_names,
             )
-            if c_tcols and ("child", cname, link) not in seen_keys:
+            if c_tcols_scored and ("child", cname, link) not in seen_keys:
                 sources.append({
                     "kind": "child",
                     "name": str(cname) if len(matched_links) == 1 else f"{cname}__{link}",
                     "table": str(cname),
                     "link": str(link),
                     "time": str(tspec.time),
-                    "columns": [str(c) for c in c_tcols],
+                    "columns": [str(c) for c, _ in c_tcols_scored],
                     "fast_latest_only": bool(len(frame) > 3_000_000 or int(train_count) > 500_000),
-                    "priority": 1 if len(frame) <= 2_000_000 else 3,
+                    "hop": 1,
+                    "text_score": float(sum(sc for _, sc in c_tcols_scored)),
                 })
                 seen_keys.add(("child", cname, link))
 
@@ -638,7 +669,7 @@ def _discover_text_sources(
                 if not pspec.key or pspec.key not in snap.frames[pname].columns:
                     continue
                 p_reserved = {c for c in (pspec.key, pspec.time, *pspec.links) if c}
-                p_tcols = detect_text_columns(
+                p_tcols_scored = _detect_text_columns_scored(
                     snap.frames[pname],
                     reserved=p_reserved,
                     time_col=pspec.time,
@@ -649,7 +680,7 @@ def _discover_text_sources(
                     max_cols=max_cols_per_table,
                     filter_target_names=filter_target_names,
                 )
-                if p_tcols and ("parent", cname, link, pname) not in seen_keys:
+                if p_tcols_scored and ("parent", cname, link, pname) not in seen_keys:
                     sources.append({
                         "kind": "parent",
                         "name": f"{cname}__{pname}",
@@ -660,13 +691,14 @@ def _discover_text_sources(
                         "parent_table": str(pname),
                         "parent_key": str(pspec.key),
                         "parent_time": str(pspec.time) if pspec.time is not None else None,
-                        "columns": [str(c) for c in p_tcols],
+                        "columns": [str(c) for c, _ in p_tcols_scored],
                         "fast_latest_only": bool(len(frame) > 3_000_000 or int(train_count) > 500_000),
-                        "priority": 2 if len(snap.frames[pname]) <= 1_000_000 else 3,
+                        "hop": 2,
+                        "text_score": float(sum(sc for _, sc in p_tcols_scored)),
                     })
                     seen_keys.add(("parent", cname, link, pname))
 
-    sources.sort(key=lambda s: (s["priority"], s["name"]))
+    sources.sort(key=lambda s: (s["hop"], -round(s["text_score"], 4), s["name"]))
     return sources[:max_sources]
 
 
@@ -1231,7 +1263,7 @@ def build_text_features(
     encode_chunk_size: int | None = None,
     n_components: int = DEFAULT_TEXT_SVD_COMPONENTS,
     max_sources: int = DEFAULT_MAX_SOURCES,
-    filter_target_names: bool = True,
+    filter_target_names: bool = False,
     max_cols_per_table: int = DEFAULT_MAX_COLS_PER_TABLE,
     min_mean_chars: float = 18.0,
     min_multiword_ratio: float = 0.25,
@@ -1251,7 +1283,7 @@ def build_text_features(
 
     ``max_unique_texts`` caps only the deterministic random training-corpus sample used
     to fit the ``TfidfVectorizer`` vocabulary; no train or prediction pairs are dropped.
-    Disable ``filter_target_names`` only when targets are isolated from feature tables.
+    Set ``filter_target_names=True`` if feature tables may contain in-place target/label columns.
     """
     resolved_model = resolve_text_model_name(model_name)
     resolved_backend = _resolve_backend(backend, has_encode_fn=(encode_fn is not None))

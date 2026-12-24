@@ -7,9 +7,8 @@
 Performs zero supervised feature selection and never inspects target labels or fits any
 supervised estimator:
 1. Drops nested/non-scalar columns.
-2. Drops sparse text-embedding columns below ``min_text_coverage`` (default ``0.20``).
-3. Drops all-NaN and constant (``nunique <= 1``) columns.
-4. Drops exact-duplicate columns (and optional high-collinearity ``|r| >= corr_threshold``
+2. Drops all-NaN and constant (``nunique <= 1``) columns.
+3. Drops exact-duplicate columns (and optional high-collinearity ``|r| >= corr_threshold``
    redundant numeric copies when requested).
 """
 
@@ -33,7 +32,6 @@ class LabelFreeFilterStats:
     n_input: int
     n_kept: int
     dropped_nested: int
-    dropped_sparse_text: int
     dropped_low_coverage: int
     dropped_constant: int
     dropped_exact_duplicate: int
@@ -104,7 +102,6 @@ def _drop_collinear_numeric(
 def filter_label_free_features(
     df_fit: pd.DataFrame,
     *,
-    min_text_coverage: float = 0.20,
     min_coverage: float = 0.0,
     drop_exact_duplicates: bool = True,
     corr_threshold: float | None = None,
@@ -121,7 +118,6 @@ def filter_label_free_features(
             n_input=len(raw_cols),
             n_kept=0,
             dropped_nested=0,
-            dropped_sparse_text=0,
             dropped_low_coverage=0,
             dropped_constant=0,
             dropped_exact_duplicate=0,
@@ -136,7 +132,6 @@ def filter_label_free_features(
         sub = df_fit
 
     dropped_nested = 0
-    dropped_sparse_text = 0
     dropped_low_cov = 0
     dropped_const = 0
     dropped_dup = 0
@@ -150,9 +145,6 @@ def filter_label_free_features(
             dropped_nested += 1
             continue
         cov = float(s.notna().mean())
-        if min_text_coverage > 0.0 and col.startswith("txt__") and cov < min_text_coverage:
-            dropped_sparse_text += 1
-            continue
         if min_coverage > 0.0 and cov < min_coverage:
             dropped_low_cov += 1
             continue
@@ -179,7 +171,6 @@ def filter_label_free_features(
         n_input=len(raw_cols),
         n_kept=len(kept),
         dropped_nested=dropped_nested,
-        dropped_sparse_text=dropped_sparse_text,
         dropped_low_coverage=dropped_low_cov,
         dropped_constant=dropped_const,
         dropped_exact_duplicate=dropped_dup,
@@ -194,7 +185,6 @@ def label_free_stats_dict(stats: LabelFreeFilterStats) -> dict[str, Any]:
         "n_input": stats.n_input,
         "n_kept": stats.n_kept,
         "dropped_nested": stats.dropped_nested,
-        "dropped_sparse_text": stats.dropped_sparse_text,
         "dropped_low_coverage": stats.dropped_low_coverage,
         "dropped_constant": stats.dropped_constant,
         "dropped_exact_duplicate": stats.dropped_exact_duplicate,

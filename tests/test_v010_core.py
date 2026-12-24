@@ -145,22 +145,23 @@ def test_label_free_filter_invariants_and_zero_gbdt_ast():
         "good_cat": ["a" if i % 2 == 0 else "b" for i in range(n)],
         "exact_dup_cat": ["a" if i % 2 == 0 else "b" for i in range(n)],
         "txt__dense__svd_0": rng.normal(size=n),
-        "txt__sparse__svd_0": [1.0 if i < 10 else np.nan for i in range(n)],
+        "txt__sparse__svd_0": [float(i) if i < 10 else np.nan for i in range(n)],
+        "txt__empty__svd_0": np.full(n, np.nan),
         "nested_list": [[1, 2] for _ in range(n)],
     })
 
-    kept, stats = filter_label_free_features(df, min_text_coverage=0.20, drop_exact_duplicates=True)
-    assert kept == ["good_num", "collinear_num", "good_cat", "txt__dense__svd_0"]
+    kept, stats = filter_label_free_features(df, drop_exact_duplicates=True)
+    # Sparse text is kept: a coverage cut-off flips between the validation fit and the refit
+    assert kept == ["good_num", "collinear_num", "good_cat", "txt__dense__svd_0", "txt__sparse__svd_0"]
     assert stats.dropped_nested == 1
-    assert stats.dropped_sparse_text == 1
-    assert stats.dropped_constant == 3
+    assert stats.dropped_constant == 4
     assert stats.dropped_exact_duplicate == 2
     assert stats.dropped_collinear == 0
 
     kept_corr, stats_corr = filter_label_free_features(
-        df, min_text_coverage=0.20, drop_exact_duplicates=True, corr_threshold=0.995
+        df, drop_exact_duplicates=True, corr_threshold=0.995
     )
-    assert kept_corr == ["good_num", "good_cat", "txt__dense__svd_0"]
+    assert kept_corr == ["good_num", "good_cat", "txt__dense__svd_0", "txt__sparse__svd_0"]
     assert stats_corr.dropped_collinear == 1
 
     lf_path = Path(__file__).resolve().parents[1] / "src" / "toqan_ds" / "label_free_filter.py"

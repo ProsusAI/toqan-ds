@@ -33,6 +33,10 @@ import pandas as pd
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 FORBIDDEN = re.compile(r"label|target|outcome|churn", re.IGNORECASE)
 
+# Event tables above this row count skip the steps whose cost grows with every event an
+# entity has: hop-3 paths, all-neighbour 2-hop aggregates, and multi-event text pooling.
+LARGE_EVENT_TABLE_ROWS = 3_000_000
+
 RESERVED_EXAMPLE_COLUMNS = ("row_id", "seed_time", "split", "cutoff", "label")
 
 _NESTED_TYPES = (list, tuple, dict, set, np.ndarray)

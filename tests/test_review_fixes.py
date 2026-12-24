@@ -1265,10 +1265,13 @@ def test_text_default_max_sources_16_and_richness_ordering():
 
 
 def test_stage2_unified_hop3_cap_and_no_500k_train_count_switch(monkeypatch):
-    """Stage 2: unified V3_MAX_3HOP_TABLE_ROWS=5M governs hop-3 & E2; train_count > 500k no longer disables them."""
-    from toqan_ds import dfs_v3
+    """Stage 2: one LARGE_EVENT_TABLE_ROWS=3M limit governs hop-3, E2 and latest-only text; train_count > 500k no longer disables them."""
+    from toqan_ds import dfs_v3, text_features, world
 
-    assert dfs_v3.V3_MAX_3HOP_TABLE_ROWS == 5_000_000
+    assert world.LARGE_EVENT_TABLE_ROWS == 3_000_000
+    assert dfs_v3.LARGE_EVENT_TABLE_ROWS is world.LARGE_EVENT_TABLE_ROWS
+    assert text_features.LARGE_EVENT_TABLE_ROWS is world.LARGE_EVENT_TABLE_ROWS
+    assert not hasattr(dfs_v3, "V3_MAX_3HOP_TABLE_ROWS")
     assert not hasattr(dfs_v3, "V3_MAX_3HOP_BRIDGE_ROWS")
     assert not hasattr(dfs_v3, "V3_MAX_3HOP_TARGET_ROWS")
 
@@ -1335,8 +1338,8 @@ def test_stage2_unified_hop3_cap_and_no_500k_train_count_switch(monkeypatch):
     assert by_child["scores"]["enable_e2_all"] is True
     assert by_child["badges"]["enable_e2_all"] is True
 
-    # Unified V3_MAX_3HOP_TABLE_ROWS=50 skips scores (60 > 50) as target & E2, keeps memberships (40) & badges (20)
-    monkeypatch.setattr(dfs_v3, "V3_MAX_3HOP_TABLE_ROWS", 50)
+    # LARGE_EVENT_TABLE_ROWS=50 skips scores (60 > 50) as target & E2, keeps memberships (40) & badges (20)
+    monkeypatch.setattr(dfs_v3, "LARGE_EVENT_TABLE_ROWS", 50)
     res_cap50 = build_dfs_features(ex, tables, train_count=n_u, **common)
     by_child_50 = {ch["table"]: ch for ch in res_cap50.plan["children"]}
     assert by_child_50["memberships"]["enable_e2_all"] is True
@@ -1345,8 +1348,8 @@ def test_stage2_unified_hop3_cap_and_no_500k_train_count_switch(monkeypatch):
     targets_50 = {sp["target_table"] for sp in res_cap50.plan["hop3_specs"]}
     assert targets_50 == {"badges"}
 
-    # Unified V3_MAX_3HOP_TABLE_ROWS=30 skips memberships (40 > 30) as bridge & E2 -> no hop3_specs despite badges (20)
-    monkeypatch.setattr(dfs_v3, "V3_MAX_3HOP_TABLE_ROWS", 30)
+    # LARGE_EVENT_TABLE_ROWS=30 skips memberships (40 > 30) as bridge & E2 -> no hop3_specs despite badges (20)
+    monkeypatch.setattr(dfs_v3, "LARGE_EVENT_TABLE_ROWS", 30)
     res_cap30 = build_dfs_features(ex, tables, train_count=n_u, **common)
     by_child_30 = {ch["table"]: ch for ch in res_cap30.plan["children"]}
     assert by_child_30["memberships"]["enable_e2_all"] is False
@@ -1356,7 +1359,7 @@ def test_stage2_unified_hop3_cap_and_no_500k_train_count_switch(monkeypatch):
 
 
 def test_stage2_text_fast_latest_only_depends_on_event_table_size_not_train_count(monkeypatch):
-    """Stage 2: fast_latest_only is gated solely by len(frame) > 3_000_000, not train_count > 500_000."""
+    """Stage 2: fast_latest_only is gated solely by len(frame) > LARGE_EVENT_TABLE_ROWS, not train_count > 500_000."""
     from toqan_ds import text_features
     from toqan_ds.world import Snapshot, infer_snapshot_spec
 

@@ -327,9 +327,9 @@ def _detect_text_columns_scored(
         if not qualifies:
             continue
 
+        # Coverage only ranks columns. A cut-off would flip a column that sits near it between the
+        # validation fit and the refit.
         coverage = float(len(nonnull)) / float(max(1, len(sub)))
-        if coverage < 0.20:
-            continue
         # Score favors informative text length, multi-word/script richness, and good coverage
         richness = max(multiword, non_latin_frac)
         score = float(coverage * np.log1p(min(mean_len, 400.0)) * (0.5 + richness))

@@ -142,3 +142,20 @@ def test_wide_parent_categories_are_split_into_steps_with_identical_values(monke
     assert {f"orders__items__last_cat{j:02d}" for j in range(14)} <= {*split.plan["kept_columns"], *split.dropped}
     monkeypatch.setattr(dfs_v3, "V3_MAX_PARENT_CAT_COLS_PER_STEP", 100)
     pd.testing.assert_frame_equal(split.features, build().features, rtol=1e-6)
+
+
+@pytest.mark.parametrize("coverage", [0.02, 0.19, 0.21, 0.9])
+def test_text_detection_has_no_coverage_cut_off(coverage):
+    from toqan_ds.text_features import detect_text_columns
+
+    n = 2000
+    n_text = int(n * coverage)
+    sentences = [f"patient reported mild symptoms during visit number {i}" for i in range(n_text)]
+    frame = pd.DataFrame({
+        "note": sentences + [None] * (n - n_text),
+        "empty": [None] * n,
+        "summary": [f"general description of record {i} in the study" for i in range(n)],
+    })
+    assert detect_text_columns(frame, reserved=set()) == ["summary", "note"]
+    # Coverage still ranks: with room for one column the better-filled one wins
+    assert detect_text_columns(frame, reserved=set(), max_cols=1) == ["summary"]

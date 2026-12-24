@@ -35,7 +35,10 @@ from toqan_ds.verify import verify_no_future_leakage
 from toqan_ds.world import Snapshot, infer_snapshot_spec
 
 
-def _assert_bit_exact_frames(got: pd.DataFrame, ref: pd.DataFrame, *, label: str = "") -> None:
+def _assert_bit_exact_frames(
+    got: pd.DataFrame, ref: pd.DataFrame, *, label: str = "", rtol: float = 0.0
+) -> None:
+    """Compare frames exactly, or within ``rtol`` for sums whose order depends on DuckDB threads."""
     assert list(got.columns) == list(ref.columns), f"{label}: column mismatch"
     assert len(got) == len(ref), f"{label}: row count mismatch"
     assert np.array_equal(got["row_id"].to_numpy(), ref["row_id"].to_numpy()), f"{label}: row_id order mismatch"
@@ -43,6 +46,11 @@ def _assert_bit_exact_frames(got: pd.DataFrame, ref: pd.DataFrame, *, label: str
         sg, sr = got[col], ref[col]
         if pd.api.types.is_numeric_dtype(sr):
             assert sg.dtype == sr.dtype, f"{label}.{col}: dtype {sg.dtype} != {sr.dtype}"
+            if rtol > 0.0:
+                np.testing.assert_allclose(
+                    sg.to_numpy(), sr.to_numpy(), rtol=rtol, atol=0.0, err_msg=f"{label}.{col}"
+                )
+                continue
             assert np.array_equal(sg.to_numpy(), sr.to_numpy(), equal_nan=True), (
                 f"{label}.{col}: numeric values are not bit-identical"
             )
@@ -210,8 +218,14 @@ def test_dfs_v3_batching_nat_unsorted_row_id_and_float32_sql_parity(monkeypatch)
         threads=2,
     )
 
-    _assert_bit_exact_frames(res_batched_f32.features, res_single_f32.features, label="batched_vs_single_f32")
-    _assert_bit_exact_frames(res_batched_f64.features, res_single_f64.features, label="batched_vs_single_f64")
+    # Two separate runs add the same decay terms in a thread-dependent order. The largest difference
+    # seen over 25 repeats was 3e-15 relative, so allow 1e-12 in float64 and one float32 rounding step.
+    _assert_bit_exact_frames(
+        res_batched_f32.features, res_single_f32.features, label="batched_vs_single_f32", rtol=1.2e-7
+    )
+    _assert_bit_exact_frames(
+        res_batched_f64.features, res_single_f64.features, label="batched_vs_single_f64", rtol=1e-12
+    )
 
     # Verify SQL FLOAT clip+cast matches numpy float64 -> float32 clip+cast bit-for-bit on shared columns
     f32_max = np.float64(np.finfo(np.float32).max) * 0.99

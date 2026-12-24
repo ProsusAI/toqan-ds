@@ -42,6 +42,18 @@ RESERVED_EXAMPLE_COLUMNS = ("row_id", "seed_time", "split", "cutoff", "label")
 _NESTED_TYPES = (list, tuple, dict, set, np.ndarray)
 
 
+def evenly_spaced_positions(n_rows: int, max_rows: int) -> np.ndarray:
+    """Return at most ``max_rows`` sorted positions spread over all of ``range(n_rows)``.
+
+    A whole-number stride such as ``range(n)[:: n // k][:k]`` stops early: with ``n = 1.9 * k``
+    the stride is 1 and only the first ``k`` rows are read.
+    """
+    n, k = int(n_rows), int(max_rows)
+    if n <= k:
+        return np.arange(max(n, 0), dtype=np.int64)
+    return (np.arange(k, dtype=np.int64) * n) // k
+
+
 def is_nested_column(series: pd.Series) -> bool:
     """Return True if ``series`` holds nested/unhashable values (lists, ndarrays, structs, dicts)."""
     dtype_str = str(series.dtype).lower()

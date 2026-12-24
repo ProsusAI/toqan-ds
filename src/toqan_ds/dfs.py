@@ -74,6 +74,7 @@ from .world import (
     FORBIDDEN,
     IDENT,
     Snapshot,
+    evenly_spaced_positions,
     infer_snapshot_spec,
     is_list_like_column,
     is_nested_column,
@@ -156,12 +157,10 @@ def _profile_table_columns(
             cut_ts = cut_ts.tz_convert("UTC").tz_localize(None)
         idx = np.flatnonzero((tser < cut_ts).to_numpy(dtype=bool, na_value=False))
         if len(idx) > PROFILE_SAMPLE_ROWS:
-            step = max(1, len(idx) // PROFILE_SAMPLE_ROWS)
-            idx = idx[::step][:PROFILE_SAMPLE_ROWS]
+            idx = idx[evenly_spaced_positions(len(idx), PROFILE_SAMPLE_ROWS)]
         sub = frame if len(idx) == len(frame) else frame.iloc[idx]
     elif len(frame) > PROFILE_SAMPLE_ROWS:
-        step = max(1, len(frame) // PROFILE_SAMPLE_ROWS)
-        sub = frame.iloc[::step].head(PROFILE_SAMPLE_ROWS)
+        sub = frame.iloc[evenly_spaced_positions(len(frame), PROFILE_SAMPLE_ROWS)]
     else:
         sub = frame
 
@@ -215,7 +214,8 @@ def _profile_table_columns(
                 types[col] = "category"
             else:
                 # Skip long free-text columns (e.g. review_text, description) instead of hashing as IDs
-                nonnull_str = s.dropna().head(500).astype(str)
+                nonnull = s.dropna()
+                nonnull_str = nonnull.iloc[evenly_spaced_positions(len(nonnull), 500)].astype(str)
                 avg_len = float(nonnull_str.str.len().mean()) if len(nonnull_str) else 0.0
                 if avg_len <= MAX_ID_AVG_CHARS:
                     types[col] = "id"

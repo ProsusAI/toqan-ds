@@ -42,7 +42,7 @@ import numpy as np
 import pandas as pd
 
 from .dfs_v3 import _default_memory_limit, _make_temp_spill_dir
-from .world import sanitize_frame_for_duckdb
+from .world import evenly_spaced_positions, sanitize_frame_for_duckdb
 
 log = logging.getLogger(__name__)
 
@@ -238,12 +238,10 @@ def discover_cohort_paths(
             tser = _to_naive_timestamps(df[tcol])
             idx = np.flatnonzero((tser < cutoff_ts).to_numpy(dtype=bool, na_value=False))
             if len(idx) > 50_000:
-                step = max(1, len(idx) // 50_000)
-                idx = idx[::step][:50_000]
+                idx = idx[evenly_spaced_positions(len(idx), 50_000)]
             sub = df if len(idx) == len(df) else df.iloc[idx]
         elif len(df) > 50_000:
-            step = max(1, len(df) // 50_000)
-            sub = df.iloc[::step].head(50_000)
+            sub = df.iloc[evenly_spaced_positions(len(df), 50_000)]
         else:
             sub = df
         sample_cache[tname] = sub

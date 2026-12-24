@@ -45,6 +45,7 @@ from pandas.api.types import is_numeric_dtype
 from .world import (
     LARGE_EVENT_TABLE_ROWS,
     Snapshot,
+    evenly_spaced_positions,
     infer_snapshot_spec,
     is_nested_column,
     sanitize_frame_for_duckdb,
@@ -218,12 +219,10 @@ def _sample_pre_cutoff(
             cut_ts = cut_ts.tz_convert("UTC").tz_localize(None)
         idx = np.flatnonzero((tser < cut_ts).to_numpy(dtype=bool, na_value=False))
         if len(idx) > max_rows:
-            step = max(1, len(idx) // max_rows)
-            idx = idx[::step][:max_rows]
+            idx = idx[evenly_spaced_positions(len(idx), max_rows)]
         return frame if len(idx) == len(frame) else frame.iloc[idx]
     if len(frame) > max_rows:
-        step = max(1, len(frame) // max_rows)
-        return frame.iloc[::step].head(max_rows)
+        return frame.iloc[evenly_spaced_positions(len(frame), max_rows)]
     return frame
 
 

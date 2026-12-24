@@ -49,6 +49,7 @@ from .world import (
     IDENT,
     LARGE_EVENT_TABLE_ROWS,
     Snapshot,
+    evenly_spaced_positions,
     infer_snapshot_spec,
     is_nested_column,
     sanitize_frame_for_duckdb,
@@ -272,8 +273,7 @@ def _detect_text_columns_scored(
     if len(sub) == 0:
         return []
     if len(sub) > 50_000:
-        step = max(1, len(sub) // 50_000)
-        sub = sub.iloc[::step].head(50_000)
+        sub = sub.iloc[evenly_spaced_positions(len(sub), 50_000)]
 
     scored: list[tuple[float, str]] = []
     min_non_latin_chars = min(6.0, float(min_mean_chars))
@@ -291,7 +291,7 @@ def _detect_text_columns_scored(
         nonnull = s.dropna()
         if len(nonnull) < min(10, max(3, min_unique // 2)):
             continue
-        sample = nonnull.head(TEXT_PROFILE_SAMPLE).astype(str).str.strip()
+        sample = nonnull.iloc[evenly_spaced_positions(len(nonnull), TEXT_PROFILE_SAMPLE)].astype(str).str.strip()
         sample = sample[sample.str.len() > 0]
         if len(sample) == 0:
             continue
@@ -1014,11 +1014,7 @@ def _aggregate_embeddings_for_source(
             tr_valid_idx = np.flatnonzero(has_text[:n_tr])
             if len(tr_valid_idx) < 5 or dim < 2:
                 return {}, {"fitted": False}
-            if len(tr_valid_idx) > 100_000:
-                step = max(1, len(tr_valid_idx) // 100_000)
-                tr_fit_idx = tr_valid_idx[::step][:100_000]
-            else:
-                tr_fit_idx = tr_valid_idx
+            tr_fit_idx = tr_valid_idx[evenly_spaced_positions(len(tr_valid_idx), 100_000)]
             X_tr_fit = proj_input_csr[tr_fit_idx]
             k = min(int(n_components), dim - 1, len(tr_fit_idx) - 1)
             if k < 1:
@@ -1227,11 +1223,7 @@ def _aggregate_embeddings_for_source(
                 tr_valid_idx = np.flatnonzero(has_text[:n_tr])
                 if len(tr_valid_idx) < 5 or dim < 2:
                     return {}, {"fitted": False}
-                if len(tr_valid_idx) > 100_000:
-                    step = max(1, len(tr_valid_idx) // 100_000)
-                    tr_fit_idx = tr_valid_idx[::step][:100_000]
-                else:
-                    tr_fit_idx = tr_valid_idx
+                tr_fit_idx = tr_valid_idx[evenly_spaced_positions(len(tr_valid_idx), 100_000)]
                 X_tr_fit = np.asarray(mean_acc[tr_fit_idx], dtype=np.float32)
                 k = min(int(n_components), dim - 1, len(tr_fit_idx) - 1)
                 if k < 1:

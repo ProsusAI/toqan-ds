@@ -420,7 +420,7 @@ def test_subsample_before_timestamp_masking_bit_exact():
     cutoff = pd.Timestamp("2023-08-01")
     got = _sample_pre_cutoff(frame, "t", cutoff, max_rows=200)
     ref_full = frame[frame["t"] < cutoff]
-    ref = ref_full.iloc[:: max(1, len(ref_full) // 200)].head(200)
+    ref = ref_full.iloc[(np.arange(200) * len(ref_full)) // 200]
     assert got.equals(ref)
 
     types = _profile_table_columns(frame, reserved={"id", "t"}, time_col="t", cutoff=cutoff)

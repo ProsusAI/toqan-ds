@@ -360,14 +360,26 @@ def _sql_escape_str(val: str) -> str:
     return val.replace("'", "''")
 
 
+def _informativeness(coverage: float, non_mode: float, n_unique: int) -> float:
+    """Scale-invariant column score: coverage x share outside the most common value x cardinality."""
+    card_norm = math.log1p(min(n_unique, 1000)) / math.log1p(1000.0)
+    return coverage * non_mode * (0.5 + 0.5 * card_norm)
+
+
 def _detect_enum_columns(
     csub: pd.DataFrame,
     col_types: dict[str, str],
+    *,
+    limit: int = V3_MAX_ENUM_COLS,
 ) -> list[dict[str, Any]]:
-    """Detect low-cardinality discrete string or integer-enum columns strictly on pre-cutoff train slice."""
+    """Detect low-cardinality discrete string or integer-enum columns strictly on pre-cutoff train slice.
+
+    When more than ``limit`` columns qualify, the most informative ones are kept
+    (same score as the numeric peer-rank columns).
+    """
     if len(csub) < 10:
         return []
-    candidates: list[tuple[int, float, str, dict[str, Any]]] = []
+    candidates: list[tuple[int, float, str, float, dict[str, Any]]] = []
     for col, ctype in sorted(col_types.items()):
         if ctype not in ("category", "number"):
             continue
@@ -392,6 +404,7 @@ def _detect_enum_columns(
             n_uniq = int(len(uniq_vals))
             if not (2 <= n_uniq <= V3_ENUM_MAX_DISTINCT):
                 continue
+            mode_count = int(counts.max())
             order = np.argsort(-counts, kind="stable")
             top_vals = [int(uniq_vals[i]) for i in order[:V3_MAX_ENUM_VALS]]
             is_int_enum = True
@@ -404,6 +417,7 @@ def _detect_enum_columns(
             n_uniq = int(len(vc))
             if not (2 <= n_uniq <= V3_ENUM_MAX_DISTINCT):
                 continue
+            mode_count = int(vc.iloc[0])
             # Sort by descending count, then alphabetically for determinism
             items = sorted(vc.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
             top_vals = [str(k) for k, _ in items[:V3_MAX_ENUM_VALS]]
@@ -416,15 +430,19 @@ def _detect_enum_columns(
             tag = base_tag if base_tag not in used_tags else f"{base_tag}_{idx_v}"
             used_tags.add(tag)
             val_entries.append({"val": v, "tag": tag})
+        n_valid = len(fin) if is_int_enum else len(s_str)
         candidates.append((
             n_uniq,
             -cov,
             col,
+            _informativeness(cov, 1.0 - mode_count / n_valid, n_uniq),
             {"column": col, "is_int": is_int_enum, "values": val_entries},
         ))
 
+    if len(candidates) > limit:
+        candidates = sorted(candidates, key=lambda x: (-round(x[3], 6), x[1], x[2]))[:limit]
     candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [c[3] for c in candidates[:V3_MAX_ENUM_COLS]]
+    return [c[4] for c in candidates]
 
 
 def _rank_numeric_columns(
@@ -440,7 +458,6 @@ def _rank_numeric_columns(
     n_rows = len(sub)
     if n_rows == 0:
         return ordered[:limit]
-    log_cap = math.log1p(1000.0)
     scored: list[tuple[int, float, float, str]] = []
     for col in ordered:
         if col not in sub.columns:
@@ -459,9 +476,7 @@ def _rank_numeric_columns(
             scored.append((0, 0.0, -round(cov, 4), col))
             continue
         non_mode = 1.0 - float(counts.max()) / float(n_fin)
-        card_norm = math.log1p(min(n_uniq, 1000)) / log_cap
-        info_score = cov * non_mode * (0.5 + 0.5 * card_norm)
-        scored.append((-1, -round(info_score, 6), -round(cov, 4), col))
+        scored.append((-1, -round(_informativeness(cov, non_mode, n_uniq), 6), -round(cov, 4), col))
     scored.sort()
     return [c for _, _, _, c in scored[:limit]]
 
@@ -666,7 +681,7 @@ def _discover_static_graph_tables(
                         cutoff=last_train_cutoff,
                     )
                     esub = _sample_pre_cutoff(eframe, espec.time, last_train_cutoff, max_rows=100_000)
-                    enums = _detect_enum_columns(esub, e_types)
+                    enums = _detect_enum_columns(esub, e_types, limit=1)
                     top_enum = enums[0] if enums else None
                     if top_enum is not None:
                         top_enum = {

@@ -31,3 +31,47 @@ def test_pre_cutoff_sample_reads_recent_rows():
     assert len(timed) == 100 and timed["v"].max() >= 197 and timed["ts"].max() < cutoff
     static = dfs_v3._sample_pre_cutoff(frame.iloc[:199], None, None, max_rows=100)
     assert len(static) == 100 and static["v"].max() >= 197
+
+
+def _enum_frame() -> pd.DataFrame:
+    n = 400
+    return pd.DataFrame({
+        "almost_constant": [1] * 396 + [2] * 4,  # fewest values, carries almost no information
+        "status": ["yes", "no", "maybe", "invited"] * (n // 4),
+    })
+
+
+def test_enum_limit_keeps_the_most_informative_column_not_the_fewest_values():
+    types = {"almost_constant": "number", "status": "category"}
+    assert [e["column"] for e in dfs_v3._detect_enum_columns(_enum_frame(), types)] == ["almost_constant", "status"]
+    assert [e["column"] for e in dfs_v3._detect_enum_columns(_enum_frame(), types, limit=1)] == ["status"]
+
+
+def test_graph_neighbour_features_use_the_most_informative_column():
+    from toqan_ds.dfs import build_dfs_features
+
+    rng = np.random.default_rng(0)
+    n = 40
+    events = _enum_frame()
+    events.insert(0, "eid", np.arange(len(events)))
+    events["uid"] = rng.integers(0, n, len(events))
+    events["ts"] = pd.Timestamp("2024-01-01") + pd.to_timedelta(rng.integers(0, 120, len(events)), "D")
+    res = build_dfs_features(
+        pd.DataFrame({"row_id": np.arange(n), "uid": np.arange(n), "cutoff": pd.Timestamp("2024-06-01")}),
+        {
+            "users": pd.DataFrame({"uid": np.arange(n)}),
+            "friends": pd.DataFrame({"a": rng.integers(0, n, 100), "b": rng.integers(0, n, 100)}),
+            "events": events,
+        },
+        cutoff_column="cutoff",
+        time_columns={"events": "ts"},
+        key_columns=["uid"],
+        train_count=n,
+        entity_table="users",
+        primary_keys={"users": "uid", "friends": None, "events": "eid"},
+        foreign_keys={"friends": {"a": "users", "b": "users"}, "events": {"uid": "users"}},
+        max_features=None,
+        preset="v3",
+    )
+    tops = {ev["top_enum"]["column"] for g in res.plan["static_graphs"] for ev in g["neighbor_events"]}
+    assert tops == {"status"}

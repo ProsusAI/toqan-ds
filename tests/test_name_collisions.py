@@ -343,3 +343,47 @@ def test_dfs_graph_neighbour_events_use_every_foreign_key():
         per_user = tables["gifts"][fk].value_counts()
         expected = fr["b"].map(per_user).fillna(0).groupby(fr["a"]).sum()
         np.testing.assert_allclose(out[col].fillna(0), ex["uid"].map(expected).fillna(0))
+
+
+@pytest.mark.parametrize("preset", ["v1", "v2"])
+def test_older_presets_keep_both_links_to_one_parent(preset):
+    rng = np.random.default_rng(8)
+    n, m = 40, 200
+    tables = {
+        "users": pd.DataFrame({"uid": np.arange(n)}),
+        "shops": pd.DataFrame({"sid": np.arange(12), "size": rng.normal(50, 10, 12)}),
+        "trips": pd.DataFrame({
+            "tid": np.arange(m),
+            "uid": rng.integers(0, n, m),
+            "from_sid": rng.integers(0, 12, m),
+            "to_sid": rng.integers(0, 12, m),
+            "ts": _times(rng, m),
+        }),
+        "gifts": pd.DataFrame({
+            "gid": np.arange(m), "giver": rng.integers(0, n, m), "taker": rng.integers(0, n, m), "ts": _times(rng, m)
+        }),
+    }
+    ex = pd.DataFrame({"row_id": np.arange(n), "uid": np.arange(n), "cutoff": pd.Timestamp("2024-04-15")})
+    res = build_dfs_features(
+        ex,
+        tables,
+        cutoff_column="cutoff",
+        time_columns={"trips": "ts", "gifts": "ts"},
+        key_columns=["uid"],
+        train_count=n,
+        entity_table="users",
+        primary_keys={"users": "uid", "shops": "sid", "trips": "tid", "gifts": "gid"},
+        foreign_keys={
+            "trips": {"uid": "users", "from_sid": "shops", "to_sid": "shops"},
+            "gifts": {"giver": "users", "taker": "users"},
+        },
+        max_features=None,
+        preset=preset,
+    )
+    built = {*res.plan["kept_columns"], *res.dropped}
+    for fk in ("giver", "taker"):
+        assert any(c.startswith(f"gifts__{fk}__") for c in built)
+    for fk in ("from_sid", "to_sid"):
+        assert any(c.startswith(f"trips__{fk}__shops__") for c in built)
+    replay = apply_dfs_plan(res.plan, ex, tables)
+    pd.testing.assert_frame_equal(replay, res.features, check_dtype=False, rtol=1e-5)

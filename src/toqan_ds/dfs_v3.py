@@ -1751,7 +1751,7 @@ def _compile_dfs_v3_steps(
                 f"CASE WHEN len({top5}) >= {k_pos} THEN {top5}[{k_pos}] END",
             )
 
-        # Distinct-timestamp inter-event gaps (P1, zero SQL lambdas for DuckDB 1.2/1.5/2.0+ compatibility)
+        # Distinct-timestamp inter-event gaps (P1, zero SQL lambdas: the syntax differs between DuckDB 1.x and 2.x)
         dtop = f"a{idx}.__dtop_age"
         gap_elems = ", ".join(
             f"CASE WHEN len({dtop}) >= {k} THEN ({dtop}[{k}] - {dtop}[{k - 1}]) END"

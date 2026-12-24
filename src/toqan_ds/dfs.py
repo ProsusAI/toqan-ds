@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -644,6 +645,7 @@ def _build_duckdb_dfs_sql(plan: dict[str, Any]) -> str:
                     selects.append(f"coalesce(a{idx}.{_quote(wnu_nm)}, 0) AS {_quote(wnu_nm)}")
 
         # Depth-2: parent_of_child (single-pass join over pre-cutoff history + bounded popularity stats)
+        parent_table_counts = Counter(pi["table"] for pi in child.get("parents", ()))
         for p_idx, parent_info in enumerate(child.get("parents", ())):
             other_link = parent_info["link"]
             pname = parent_info["table"]
@@ -651,7 +653,7 @@ def _build_duckdb_dfs_sql(plan: dict[str, Any]) -> str:
             ptime = parent_info.get("time")
             pnums: list[str] = list(parent_info.get("numbers", ()))
             pcats: list[str] = list(parent_info.get("categories", ()))
-            q = f"{p}{pname}__"
+            q = f"{p}{other_link}__{pname}__" if parent_table_counts[pname] > 1 else f"{p}{pname}__"
 
             d2_aggs: list[str] = []
             d2_selects: list[tuple[str, str]] = []  # (alias, outer_sql_expr)
@@ -1181,12 +1183,14 @@ def _build_duckdb_dfs_v1_sql(plan: dict[str, Any]) -> str:
             for c in cols:
                 selects.append(f"{alias}.{_quote(c)} AS {_quote(f'{tname}__{c}')}")
 
+    child_table_counts = Counter(ch["table"] for ch in children)
     for idx, child in enumerate(children):
         cname = child["table"]
         link = child["link"]
         time_col = child["time"]
         col_types: dict[str, str] = child["columns"]
-        p = f"{cname}__"
+        p = f"{cname}__{link}__" if child_table_counts[cname] > 1 else f"{cname}__"
+        parent_table_counts = Counter(pi["table"] for pi in child.get("parents", ()))
         t_ref = f"c.{_quote(time_col)}"
 
         agg_cols: list[str] = [
@@ -1278,7 +1282,7 @@ def _build_duckdb_dfs_v1_sql(plan: dict[str, Any]) -> str:
             pkey = pinfo["key"]
             ptime = pinfo.get("time")
             pnums = list(pinfo.get("numbers", ()))
-            q = f"{p}{pname}__"
+            q = f"{p}{other_link}__{pname}__" if parent_table_counts[pname] > 1 else f"{p}{pname}__"
             d2_aggs: list[str] = []
             d2_sels: list[tuple[str, str]] = []
             d2 = f"d{idx}_{p_idx}"

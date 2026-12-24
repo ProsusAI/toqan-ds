@@ -441,6 +441,9 @@ class EventSequenceConfig:
     carry_budget_tokens: int = 250
     forbidden_fields: tuple[str, ...] = ()
     privacy: PrivacyConfig = DEFAULT_PRIVACY
+    #: Skip auto-discovered columns named like a target (label, target, outcome, churn).
+    #: Turn on only when feature tables may contain the task's own label column.
+    filter_target_names: bool = False
 
 
 @dataclass(frozen=True)
@@ -736,6 +739,7 @@ def _auto_discover_sources(
     entity_table: str | None,
     max_fields_per_table: int,
     forbidden: frozenset[str],
+    filter_target_names: bool = False,
 ) -> list[EventSourceSpec]:
     sources: list[EventSourceSpec] = []
     for tname in sorted(snap.spec.feature_tables()):
@@ -759,7 +763,7 @@ def _auto_discover_sources(
             col_s = str(col)
             if col_s in reserved or col_s.casefold() in forbidden:
                 continue
-            if not IDENT.match(col_s) or FORBIDDEN.search(col_s):
+            if not IDENT.match(col_s) or (filter_target_names and FORBIDDEN.search(col_s)):
                 continue
             if col_s.lower() in {"time", _SYNTHETIC_TYPE_FIELD}:
                 continue
@@ -1146,6 +1150,7 @@ def build_event_sequences(
                 entity_table=entity_table,
                 max_fields_per_table=cfg.max_fields_per_table,
                 forbidden=forbidden,
+                filter_target_names=cfg.filter_target_names,
             )
             if entity_key is not None
             else []

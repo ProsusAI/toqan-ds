@@ -75,3 +75,27 @@ def test_graph_neighbour_features_use_the_most_informative_column():
     )
     tops = {ev["top_enum"]["column"] for g in res.plan["static_graphs"] for ev in g["neighbor_events"]}
     assert tops == {"status"}
+
+
+@pytest.mark.parametrize("filter_on", [False, True])
+def test_event_sequence_target_name_filter_is_off_by_default(filter_on):
+    from toqan_ds.legacy.event_sequence import EventSequenceConfig, build_event_sequences
+
+    n = 10
+    res = build_event_sequences(
+        pd.DataFrame({"row_id": np.arange(n), "uid": np.arange(n), "cutoff": pd.Timestamp("2024-06-01")}),
+        {
+            "users": pd.DataFrame({"uid": np.arange(n)}),
+            "visits": pd.DataFrame({
+                "vid": np.arange(n), "uid": np.arange(n), "ts": pd.Timestamp("2024-05-01"), "outcome_code": ["won"] * n
+            }),
+        },
+        cutoff_column="cutoff",
+        time_columns={"visits": "ts"},
+        key_columns=["uid"],
+        entity_table="users",
+        primary_keys={"users": "uid", "visits": "vid"},
+        foreign_keys={"visits": {"uid": "users"}},
+        config=EventSequenceConfig(filter_target_names=True) if filter_on else None,
+    )
+    assert ("outcome_code" in str(res.plan)) is not filter_on

@@ -1264,5 +1264,170 @@ def test_text_default_max_sources_16_and_richness_ordering():
     assert sources[1]["text_score"] > sources[2]["text_score"]
 
 
+def test_stage2_unified_hop3_cap_and_no_500k_train_count_switch(monkeypatch):
+    """Stage 2: unified V3_MAX_3HOP_TABLE_ROWS=5M governs hop-3 & E2; train_count > 500k no longer disables them."""
+    from toqan_ds import dfs_v3
+
+    assert dfs_v3.V3_MAX_3HOP_TABLE_ROWS == 5_000_000
+    assert not hasattr(dfs_v3, "V3_MAX_3HOP_BRIDGE_ROWS")
+    assert not hasattr(dfs_v3, "V3_MAX_3HOP_TARGET_ROWS")
+
+    rng = np.random.default_rng(7)
+    n_u = 30
+    base = pd.Timestamp("2024-01-01")
+    cutoff = pd.Timestamp("2024-06-01")
+    users = pd.DataFrame({"uid": np.arange(n_u)})
+    groups = pd.DataFrame({"gid": np.arange(6), "tier": np.arange(6, dtype=float)})
+    memberships = pd.DataFrame({
+        "mid": np.arange(40),
+        "uid": rng.integers(0, n_u, size=40),
+        "gid": rng.integers(0, 6, size=40),
+        "m_time": [base + pd.Timedelta(days=int(d)) for d in rng.integers(0, 120, size=40)],
+        "weight": rng.uniform(1.0, 10.0, size=40),
+    })
+    scores = pd.DataFrame({
+        "sid": np.arange(60),
+        "uid": rng.integers(0, n_u, size=60),
+        "s_time": [base + pd.Timedelta(days=int(d)) for d in rng.integers(0, 120, size=60)],
+        "pts": rng.normal(50.0, 10.0, size=60),
+    })
+    badges = pd.DataFrame({
+        "bid": np.arange(20),
+        "uid": rng.integers(0, n_u, size=20),
+        "b_time": [base + pd.Timedelta(days=int(d)) for d in rng.integers(0, 120, size=20)],
+        "rank": rng.uniform(1.0, 5.0, size=20),
+    })
+    ex = pd.DataFrame({"row_id": np.arange(n_u), "uid": np.arange(n_u), "cutoff": cutoff})
+    tables = {
+        "users": users,
+        "groups": groups,
+        "memberships": memberships,
+        "scores": scores,
+        "badges": badges,
+    }
+    common = dict(
+        cutoff_column="cutoff",
+        time_columns={"memberships": "m_time", "scores": "s_time", "badges": "b_time"},
+        key_columns=["uid"],
+        primary_keys={
+            "users": "uid",
+            "groups": "gid",
+            "memberships": "mid",
+            "scores": "sid",
+            "badges": "bid",
+        },
+        foreign_keys={
+            "memberships": {"uid": "users", "gid": "groups"},
+            "scores": {"uid": "users"},
+            "badges": {"uid": "users"},
+        },
+        entity_table="users",
+        preset="v3",
+        max_features=None,
+    )
+
+    # train_count > 500_000 must NOT disable hop3_specs or enable_e2_all
+    res_big_train = build_dfs_features(ex, tables, train_count=600_000, **common)
+    targets_big = {sp["target_table"] for sp in res_big_train.plan["hop3_specs"]}
+    assert {"scores", "badges"}.issubset(targets_big)
+    by_child = {ch["table"]: ch for ch in res_big_train.plan["children"]}
+    assert by_child["memberships"]["enable_e2_all"] is True
+    assert by_child["scores"]["enable_e2_all"] is True
+    assert by_child["badges"]["enable_e2_all"] is True
+
+    # Unified V3_MAX_3HOP_TABLE_ROWS=50 skips scores (60 > 50) as target & E2, keeps memberships (40) & badges (20)
+    monkeypatch.setattr(dfs_v3, "V3_MAX_3HOP_TABLE_ROWS", 50)
+    res_cap50 = build_dfs_features(ex, tables, train_count=n_u, **common)
+    by_child_50 = {ch["table"]: ch for ch in res_cap50.plan["children"]}
+    assert by_child_50["memberships"]["enable_e2_all"] is True
+    assert by_child_50["scores"]["enable_e2_all"] is False
+    assert by_child_50["badges"]["enable_e2_all"] is True
+    targets_50 = {sp["target_table"] for sp in res_cap50.plan["hop3_specs"]}
+    assert targets_50 == {"badges"}
+
+    # Unified V3_MAX_3HOP_TABLE_ROWS=30 skips memberships (40 > 30) as bridge & E2 -> no hop3_specs despite badges (20)
+    monkeypatch.setattr(dfs_v3, "V3_MAX_3HOP_TABLE_ROWS", 30)
+    res_cap30 = build_dfs_features(ex, tables, train_count=n_u, **common)
+    by_child_30 = {ch["table"]: ch for ch in res_cap30.plan["children"]}
+    assert by_child_30["memberships"]["enable_e2_all"] is False
+    assert by_child_30["scores"]["enable_e2_all"] is False
+    assert by_child_30["badges"]["enable_e2_all"] is True
+    assert res_cap30.plan["hop3_specs"] == []
+
+
+def test_stage2_text_fast_latest_only_depends_on_event_table_size_not_train_count(monkeypatch):
+    """Stage 2: fast_latest_only is gated solely by len(frame) > 3_000_000, not train_count > 500_000."""
+    from toqan_ds import text_features
+    from toqan_ds.world import Snapshot, infer_snapshot_spec
+
+    n = 40
+    base = pd.Timestamp("2024-01-01")
+    cutoff = pd.Timestamp("2024-06-01")
+    users = pd.DataFrame({"uid": np.arange(n)})
+    topics = pd.DataFrame({
+        "tid": np.arange(n),
+        "title": [f"discussion forum topic header number {i} covering technical design" for i in range(n)],
+    })
+    posts = pd.DataFrame({
+        "pid": np.arange(n),
+        "uid": np.arange(n),
+        "tid": np.arange(n),
+        "ts": [base + pd.Timedelta(days=i % 30) for i in range(n)],
+        "body": [f"detailed community question body number {i} explaining relational query performance" for i in range(n)],
+    })
+    tables = {"users": users, "topics": topics, "posts": posts}
+    spec = infer_snapshot_spec(
+        tables,
+        {"posts": "ts"},
+        key_columns=["uid"],
+        primary_keys={"users": "uid", "topics": "tid", "posts": "pid"},
+        foreign_keys={"posts": {"uid": "users", "tid": "topics"}},
+    )
+    snap = Snapshot(spec, tables)
+
+    # Small event table (40 <= 3M) with huge train_count (600k > 500k) -> fast_latest_only must stay False
+    sources_big_train = text_features._discover_text_sources(
+        snap,
+        entity_key="uid",
+        entity_table="users",
+        last_train_cutoff=cutoff,
+        train_count=600_000,
+        max_sources=16,
+        max_cols_per_table=6,
+    )
+    by_name = {s["name"]: s for s in sources_big_train}
+    assert by_name["posts"]["fast_latest_only"] is False
+    assert by_name["posts__topics"]["fast_latest_only"] is False
+
+    # Huge event table (> 3M) with small train_count (100) -> fast_latest_only must be True for child & 2-hop parent
+    class _LargeFrameProxy:
+        columns = posts.columns
+
+        def __len__(self) -> int:
+            return 3_000_001
+
+    monkeypatch.setattr(
+        text_features,
+        "_detect_text_columns_scored",
+        lambda frame, **kw: [("body", 10.0)] if "body" in frame.columns else (
+            [("title", 10.0)] if "title" in frame.columns else []
+        ),
+    )
+    snap_large = Snapshot(spec, {"users": users, "topics": topics, "posts": _LargeFrameProxy()})
+    sources_big_table = text_features._discover_text_sources(
+        snap_large,
+        entity_key="uid",
+        entity_table="users",
+        last_train_cutoff=cutoff,
+        train_count=100,
+        max_sources=16,
+        max_cols_per_table=6,
+    )
+    by_name_big = {s["name"]: s for s in sources_big_table}
+    assert by_name_big["posts"]["fast_latest_only"] is True
+    assert by_name_big["posts__topics"]["fast_latest_only"] is True
+
+
+
 
 

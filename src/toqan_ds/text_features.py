@@ -655,7 +655,7 @@ def _discover_text_sources(
                     "link": str(link),
                     "time": str(tspec.time),
                     "columns": [str(c) for c, _ in c_tcols_scored],
-                    "fast_latest_only": bool(len(frame) > 3_000_000 or int(train_count) > 500_000),
+                    "fast_latest_only": bool(len(frame) > 3_000_000),
                     "hop": 1,
                     "text_score": float(sum(sc for _, sc in c_tcols_scored)),
                 })
@@ -692,7 +692,7 @@ def _discover_text_sources(
                         "parent_key": str(pspec.key),
                         "parent_time": str(pspec.time) if pspec.time is not None else None,
                         "columns": [str(c) for c, _ in p_tcols_scored],
-                        "fast_latest_only": bool(len(frame) > 3_000_000 or int(train_count) > 500_000),
+                        "fast_latest_only": bool(len(frame) > 3_000_000),
                         "hop": 2,
                         "text_score": float(sum(sc for _, sc in p_tcols_scored)),
                     })

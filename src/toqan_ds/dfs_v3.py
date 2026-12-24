@@ -65,8 +65,7 @@ V3_MAX_ENUM_VALS = 5
 V3_ENUM_MAX_DISTINCT = 8
 V3_MAX_3HOP_TARGETS = 4
 V3_MAX_3HOP_NUM_COLS = 2
-V3_MAX_3HOP_BRIDGE_ROWS = 3_000_000
-V3_MAX_3HOP_TARGET_ROWS = 2_000_000
+V3_MAX_3HOP_TABLE_ROWS = 5_000_000
 V3_MAX_STATIC_GRAPH_EVENTS = 2
 V3_PEER_MIN_UNIQUE = 2
 V3_PEER_MAX_UNIQUE = 2000
@@ -728,7 +727,7 @@ def _discover_hop3_specs(
         if entity_table and tname == entity_table:
             continue
         n_rows = len(snap.frames[tname])
-        if n_rows > V3_MAX_3HOP_TARGET_ROWS:
+        if n_rows > V3_MAX_3HOP_TABLE_ROWS:
             continue
         raw_num_cols = sorted(c for c, k in ch["columns"].items() if k == "number")
         if len(raw_num_cols) > V3_MAX_3HOP_NUM_COLS:
@@ -753,7 +752,7 @@ def _discover_hop3_specs(
     specs: list[dict[str, Any]] = []
     for c_idx, ch in enumerate(children_plan):
         b_tbl = ch["table"]
-        if len(snap.frames[b_tbl]) > V3_MAX_3HOP_BRIDGE_ROWS:
+        if len(snap.frames[b_tbl]) > V3_MAX_3HOP_TABLE_ROWS:
             continue
         for p_idx, pinfo in enumerate(ch.get("parents", ())):
             pname = pinfo["table"]
@@ -3383,17 +3382,12 @@ def build_dfs_v3_features(
             "mnar_num_cols": mnar_num_cols,
             "enum_cols": enum_cols,
             "peer_standing": peer_standing,
-            "enable_e2_all": (
-                len(snap.frames[cname]) <= V3_MAX_3HOP_BRIDGE_ROWS
-                and int(train_count) <= 500_000
-            ),
+            "enable_e2_all": len(snap.frames[cname]) <= V3_MAX_3HOP_TABLE_ROWS,
             "parents": parents_plan,
         })
 
-    hop3_specs = (
-        _discover_hop3_specs(snap, children_plan, entity_table, last_train_cutoff=last_train_cutoff)
-        if int(train_count) <= 500_000
-        else []
+    hop3_specs = _discover_hop3_specs(
+        snap, children_plan, entity_table, last_train_cutoff=last_train_cutoff
     )
     static_graphs = _discover_static_graph_tables(
         snap,

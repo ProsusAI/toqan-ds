@@ -6,7 +6,7 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B-252BDD?style=flat-square&labelColor=211D1D&logo=python&logoColor=white" alt="Python 3.10+" /></a>
   <a href="src/toqan_ds/dfs_v3.py"><img src="https://img.shields.io/badge/Engine-DuckDB_DFS_v3%2B-895B00?style=flat-square&labelColor=211D1D&logo=duckdb&logoColor=white" alt="DuckDB DFS v3+" /></a>
   <a href="src/toqan_ds/sql_agent/llm.py"><img src="https://img.shields.io/badge/LLM-Any_API_Key_or_$0-C20000?style=flat-square&labelColor=211D1D&logo=white&logoColor=white" alt="Any LLM API Key" /></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/Tests-74%2F74_Passing-007118?style=flat-square&labelColor=211D1D&logo=white&logoColor=white" alt="Tests 74/74" /></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/Tests-125%2F125_Passing-007118?style=flat-square&labelColor=211D1D&logo=white&logoColor=white" alt="Tests 125/125" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-6E4A0A?style=flat-square&labelColor=211D1D&logo=white&logoColor=white" alt="License: Apache-2.0" /></a>
 </p>
 
@@ -67,7 +67,7 @@ preds = ds.predict(test_df, {"customers": customers, "orders": orders})
 
 `toqan-ds` `v0.1.0` promotes a 100% model-agnostic, strictly inductive relational feature stack as the default engine:
 
-- **DFS v3+ Engine:** Schema-driven DuckDB SQL synthesis across 1-hop, 2-hop, 3-hop, and static-graph paths with exponential decay, temporal entropy, and cohort context.
+- **DFS v3+ Engine:** Schema-driven DuckDB SQL synthesis across 1-hop, 2-hop, and static-graph paths with exponential decay, temporal entropy, and cohort context.
 - **Stationary Matured Outcome History:** Pure DuckDB point-in-time entity outcome history and Leave-One-Out peer cohort encoding with strict horizon maturity guards.
 - **Label-Free Feature Cleaning & Robust Preprocessing:** Train-only, zero-label column filtering paired with quantile-clipped, `log1p`-stabilized `float32` preprocessing.
 - **Optional Point-in-Time Text Embeddings (`toqan-ds[text]`):** Pre-cutoff free-text encoding with pinned `BAAI/bge-small-en-v1.5` (MIT) or TF-IDF fallback and train-only SVD compression.
@@ -76,7 +76,7 @@ preds = ds.predict(test_df, {"customers": customers, "orders": orders})
 <details>
 <summary>Technical details (APIs, defaults & pinned text revision)</summary>
 
-- **DFS v3+ (`build_dfs_features`, default `preset="v3"`):** Strictly inductive (`[:train_count]`) DuckDB synthesis across 1-hop, 2-hop bipartite `ASOF`, 3-hop, and static-graph paths — combining continuous exponential decay intensities, exact k-th recency & inter-event gap acceleration, temporal Shannon entropy, macro normalization & causal historical peer ranks (`causal_peer_rank_*`), strictly pre-cutoff peer/cohort context, calendar-drift guard, compact feature budgeting, and `float32` output.
+- **DFS v3+ (`build_dfs_features`, default `preset="v3"`):** Strictly inductive (`[:train_count]`) DuckDB synthesis across 1-hop, 2-hop bipartite `ASOF`, and static-graph paths — combining continuous exponential decay intensities, exact k-th recency & inter-event gap acceleration, temporal Shannon entropy, macro normalization & causal historical peer ranks (`causal_peer_rank_*`), strictly pre-cutoff peer/cohort context, calendar-drift guard, compact feature budgeting, and `float32` output.
 - **Outcome History (`build_outcome_history_features`):** Point-in-time entity outcome history (`known_at = anchor + H <= LEAST(seed_ts, visible_cutoff)`) and exact Leave-One-Out (LOO) peer cohort target encoding, defaulting to stationary columns (`stationary_only=True`) with target-isolated cache keys (`outcome_history_cache_key`).
 - **Cleaning & Preprocessing (`filter_label_free_features`, `RobustFMPreprocessor`):** Train-only, zero-label column filtering (nested, constant, exact-duplicate, and optional collinearity pruning) plus quantile-clipped, `log1p`-stabilized `float32` preprocessing safe for CPU and GPU models alike.
 - **Text Embeddings (`toqan-ds[text]`, `detect_text_columns`):** Schema-driven free-text column discovery, strictly pre-cutoff encoding with pinned `BAAI/bge-small-en-v1.5` (MIT, revision `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`) or zero-dependency TF-IDF fallback, recency-weighted pooling, and train-only `TruncatedSVD` compression.
@@ -88,7 +88,7 @@ preds = ds.predict(test_df, {"customers": customers, "orders": orders})
 
 Self-computed standalone benchmark results and rankings across the 21 RelBench v1 tasks — evaluated with `PriorLabs/relarena` (`relarena-α`) against `fastdfs==1.2` on frozen `LightGBM` and `Kumo-Tabular-L`, together with methodology, confidence intervals, cold featurization runtime/RAM profiles, and third-party licence & trademark disclosures — are reported in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**.
 
-**`v0.1.1` update:** Replaces transductive batch `pct_rank_*` with strictly inductive historical peer standing (`causal_peer_rank_*`), adds DuckDB 1.2 compatibility and review fixes, and includes a verified 21-task non-transductive RelArena replay (self-computed point-estimate Elo; confidence intervals overlap; not endorsed by Prior Labs) — see [`CHANGELOG.md`](CHANGELOG.md) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+**`v0.1.2` update:** Keeps 100% of training and evaluation text via chunked dense embeddings, replaces SQL lambdas with standard SQL for DuckDB 2.x (`duckdb>=1.5,<3`; DuckDB 1.2 is no longer supported), removes all row-count and table-size feature switches for one uniform 2-hop DFS v3+ and latest point-in-time text pipeline, removes 20% text-coverage cut-offs, sets `filter_target_names=False` by default, fixes doubly linked tables and `causal_peer_rank_*` tie jitter, uses data-driven column/FK selection with a shared 8-column parent-table budget, and includes a verified 21-task RelArena replay (`toqan-ds-kumo`: `2087.2` Models + Systems / `2099.7` Models-Only, max wall `2.82 h`, peak RAM `103.7 GiB`, peak VRAM `44.9 GiB`; `toqan-ds-lightgbm`: `1882.5` / `1897.1`, max wall `1.02 h`, peak RAM `52.9 GiB`; self-computed point-estimate Elo; confidence intervals overlap; not endorsed by Prior Labs) — see [`CHANGELOG.md`](CHANGELOG.md) and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Legacy Baselines
 

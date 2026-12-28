@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.2
+
+- Kept 100% of training and evaluation text via chunked dense embedding accumulation (`text_features.py`), removing the 150k frequency cap and its train/test mismatch.
+- Replaced SQL lambda expressions with zero-lambda standard SQL for DuckDB 2.x compatibility and updated the dependency to `duckdb>=1.5,<3` (note: DuckDB 1.2 is no longer supported; the minimum is now DuckDB 1.5).
+- Fixed run-to-run tie jitter in `causal_peer_rank_*` quantile knots (`1e-9` tolerance) so discrete columns are deterministic across runs, and verified thread-ordered sums match within `1e-12`.
+- Removed both the `>500k` training-row switch and all table-size thresholds (`LARGE_EVENT_TABLE_ROWS`) for one uniform pipeline across every schema: 2-hop DFS v3+ without 3-hop joins or all-neighbour 2-hop aggregates, and 1 latest point-in-time text per timed source by default (`DEFAULT_MAX_CHILD_EVENTS_PER_ROW = 1`; callers can still opt into multi-event decay pooling with `max_events_per_row > 1`).
+- Changed `filter_target_names` default from `True` to `False` across DFS, text features, and legacy event sequences.
+- Replaced alphabetical column and foreign-key picks with data-driven selection: peer-rank numeric columns and low-cardinality columns are ranked by information instead of column name or distinct count, sampling uses evenly spaced rows instead of integer stride, six internal size limits were raised so they do not silently bind on medium schemas, and each parent lookup table shares one budget of 8 columns ranked by information across numerics and categories (`V3_MAX_PARENT_COLS = 8`, with wide parent-category queries split to stay within 32 GiB DuckDB memory).
+- Fixed doubly linked tables: tables with two foreign keys to the same parent now get unique feature-source names, and every foreign key is traversed in 2-hop, static-graph, and v1/v2 joins.
+- Removed the 20% text-coverage cut-offs in text detection and label-free filtering, and raised the text-source cap from 8 to 16.
+- Verified 21-task `PriorLabs/relarena` (`seed=0`, `n_trials=0`, `duckdb==1.5.0`, `lightgbm==4.6.0`, no class-balanced Kumo context) replay on `v0.1.2`: `toqan-ds-kumo` scores `2087.2` (Models + Systems, `n=21`, 95% CI `2003.8`–`2210.3`) / `2099.7` (Models-Only, `n=17`, 95% CI `2013.4`–`2239.9`), max wall `2.82 h`, peak RAM `103.7 GiB`, peak VRAM `44.9 GiB`; `toqan-ds-lightgbm` scores `1882.5` (Models + Systems, 95% CI `1796.8`–`1989.1`) / `1897.1` (Models-Only, 95% CI `1802.2`–`2012.4`), max wall `1.02 h`, peak RAM `52.9 GiB` (self-computed point-estimate Elo; confidence intervals overlap; not an official leaderboard entry and not endorsed by Prior Labs; see `docs/BENCHMARKS.md`).
+
 ## 0.1.1
 
 - Replaced transductive batch `pct_rank_*` with strictly inductive causal historical-database peer standing (`causal_peer_rank_*`, `< seed_time`, single-row vs. batch identical to `1e-12`). Refit feature plans and models before use.

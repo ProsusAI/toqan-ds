@@ -6,8 +6,9 @@
 
 Automatically discovers free-text columns across entity, 1-hop timed child, and 2-hop
 parent-of-child tables with zero dataset-specific hardcoding, encodes deduplicated strings
-strictly on pre-cutoff rows (``event_time < seed_time``), aggregates lifetime / decayed /
-last-event semantic embeddings, and fits ``TruncatedSVD`` compression strictly on training rows.
+strictly on pre-cutoff rows (``event_time < seed_time``), selects the latest pre-cutoff text
+per source by default (or pools multiple recent texts with exponential time decay when
+``max_events_per_row > 1``), and fits ``TruncatedSVD`` compression strictly on training rows.
 
 Supports three backends:
 - ``"sentence_transformers"`` (optional extra ``toqan-ds[text]``): GPU-batched normalized
@@ -47,7 +48,6 @@ from .dfs_v3 import _default_memory_limit, _make_temp_spill_dir
 from .world import (
     FORBIDDEN,
     IDENT,
-    LARGE_EVENT_TABLE_ROWS,
     Snapshot,
     evenly_spaced_positions,
     infer_snapshot_spec,
@@ -75,7 +75,7 @@ DEFAULT_DECAY_TAU_DAYS = 30.0
 DEFAULT_MAX_CHARS = 768
 DEFAULT_MAX_COLS_PER_TABLE = 6
 DEFAULT_MAX_SOURCES = 16
-DEFAULT_MAX_CHILD_EVENTS_PER_ROW = 32
+DEFAULT_MAX_CHILD_EVENTS_PER_ROW = 1
 DEFAULT_MAX_UNIQUE_TEXTS = 150_000
 DEFAULT_ENCODE_CHUNK_SIZE = 4096
 DEFAULT_ST_CHUNK_SIZE = 32_768
@@ -588,7 +588,6 @@ def _discover_text_sources(
     entity_key: str,
     entity_table: str | None,
     last_train_cutoff: pd.Timestamp | None,
-    train_count: int,
     max_sources: int,
     max_cols_per_table: int,
     filter_target_names: bool = False,
@@ -680,7 +679,6 @@ def _discover_text_sources(
                     "link": str(link),
                     "time": str(tspec.time),
                     "columns": [str(c) for c, _ in c_tcols_scored],
-                    "fast_latest_only": bool(len(frame) > LARGE_EVENT_TABLE_ROWS),
                     "hop": 1,
                     "text_score": float(sum(sc for _, sc in c_tcols_scored)),
                 })
@@ -723,7 +721,6 @@ def _discover_text_sources(
                         "parent_key": str(pspec.key),
                         "parent_time": str(pspec.time) if pspec.time is not None else None,
                         "columns": [str(c) for c, _ in p_tcols_scored],
-                        "fast_latest_only": bool(len(frame) > LARGE_EVENT_TABLE_ROWS),
                         "hop": 2,
                         "text_score": float(sum(sc for _, sc in p_tcols_scored)),
                     })
@@ -782,8 +779,8 @@ def _extract_source_pairs(
             base = snap.frames[cname][[link, tcol]].copy()
             base["__tidx"] = np.arange(len(base), dtype=np.int64)
             con.register("child_tbl", sanitize_frame_for_duckdb(base))
-            if bool(src.get("fast_latest_only", False)):
-                # O(N) single-pass hash arg_max (avoids multi-million-row window sort)
+            if int(max_events_per_row) <= 1 or bool(src.get("fast_latest_only", False)):
+                # O(N) single-pass hash arg_max (1 latest pre-cutoff text per row)
                 sql = (
                     f"SELECT ex.row_id, "
                     f"  min((epoch_us(ex.seed_time) - epoch_us(c.{_quote(tcol)})) / 86400000000.0) AS age_days, "
@@ -823,7 +820,7 @@ def _extract_source_pairs(
         con.register("child_tbl", sanitize_frame_for_duckdb(cbase))
         con.register("parent_tbl", sanitize_frame_for_duckdb(pbase))
         ptime_cond = f" AND p.{_quote(ptime)} < ex.seed_time" if ptime else ""
-        if bool(src.get("fast_latest_only", False)):
+        if int(max_events_per_row) <= 1 or bool(src.get("fast_latest_only", False)):
             sql = (
                 f"SELECT ex.row_id, "
                 f"  min((epoch_us(ex.seed_time) - epoch_us(c.{_quote(ctime)})) / 86400000000.0) AS age_days, "
@@ -1305,6 +1302,9 @@ def build_text_features(
 ) -> TextBuildResult:
     """Discover text sources, encode all train/eval texts in bounded chunks, and fit SVD.
 
+    By default (``max_events_per_row=1``), each timed child or parent-of-child text source
+    uses the single latest pre-cutoff text per row uniformly regardless of table size;
+    pass ``max_events_per_row > 1`` to enable multi-event exponential-decay pooling.
     ``max_unique_texts`` caps only the deterministic random training-corpus sample used
     to fit the ``TfidfVectorizer`` vocabulary; no train or prediction pairs are dropped.
     Set ``filter_target_names=True`` if feature tables may contain in-place target/label columns.
@@ -1368,7 +1368,6 @@ def build_text_features(
         entity_key=entity_key,
         entity_table=entity_table,
         last_train_cutoff=last_train_cutoff,
-        train_count=train_count,
         max_sources=max_sources,
         filter_target_names=filter_target_names,
         max_cols_per_table=max_cols_per_table,

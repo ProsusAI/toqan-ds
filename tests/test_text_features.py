@@ -471,6 +471,7 @@ def test_sparse_tfidf_pooling_no_dense_toarray_and_exact_parity(monkeypatch):
         train_count=train_count,
         backend="tfidf",
         n_components=4,
+        max_events_per_row=32,
         seed=0,
     )
     assert "txt__events__decay_cos_sim" in res.features.columns

@@ -751,6 +751,7 @@ def test_text_no_pair_drop_above_max_unique_and_unbiased_tfidf_sampling(monkeypa
         key_columns=["ent_id"],
         train_count=n_train,
         backend="tfidf",
+        max_events_per_row=32,
         max_unique_texts=50,
         n_components=4,
         seed=0,
@@ -763,6 +764,7 @@ def test_text_no_pair_drop_above_max_unique_and_unbiased_tfidf_sampling(monkeypa
         key_columns=["ent_id"],
         train_count=n_train,
         backend="tfidf",
+        max_events_per_row=32,
         max_unique_texts=50,
         n_components=4,
         seed=0,
@@ -775,6 +777,7 @@ def test_text_no_pair_drop_above_max_unique_and_unbiased_tfidf_sampling(monkeypa
         key_columns=["ent_id"],
         train_count=n_train,
         backend="tfidf",
+        max_events_per_row=32,
         max_unique_texts=50,
         n_components=4,
         seed=0,
@@ -787,6 +790,7 @@ def test_text_no_pair_drop_above_max_unique_and_unbiased_tfidf_sampling(monkeypa
         key_columns=["ent_id"],
         train_count=n_train,
         backend="tfidf",
+        max_events_per_row=32,
         max_unique_texts=50,
         n_components=4,
         seed=1,
@@ -851,6 +855,7 @@ def test_text_no_pair_drop_above_max_unique_and_unbiased_tfidf_sampling(monkeypa
         key_columns=["ent_id"],
         train_count=n_train,
         backend="sentence_transformers",
+        max_events_per_row=32,
         max_unique_texts=50,
         encode_chunk_size=37,
         n_components=4,
@@ -923,7 +928,7 @@ def test_chunked_dense_accumulation_matches_unchunked_and_single_row_invariance(
 
     monkeypatch.setitem(sys.modules, "sentence_transformers", types.SimpleNamespace(SentenceTransformer=_MockST))
 
-    for tbl_label, ev_tbl in (("multi_event", events), ("single_event", single_events)):
+    for tbl_label, ev_tbl, max_ev in (("multi_event", events, 32), ("single_event", single_events, 1)):
         for backend_kw, replay_kw in (
             ({"backend": "encode_fn", "encode_fn": _hash_embed}, {"encode_fn": _hash_embed}),
             ({"backend": "sentence_transformers", "device": "cpu"}, {}),
@@ -936,6 +941,7 @@ def test_chunked_dense_accumulation_matches_unchunked_and_single_row_invariance(
                 time_columns={"events": "ev_time"},
                 key_columns=["ent_id"],
                 train_count=n_train,
+                max_events_per_row=max_ev,
                 encode_chunk_size=7,
                 n_components=5,
                 seed=0,
@@ -951,6 +957,7 @@ def test_chunked_dense_accumulation_matches_unchunked_and_single_row_invariance(
                 time_columns={"events": "ev_time"},
                 key_columns=["ent_id"],
                 train_count=n_train,
+                max_events_per_row=max_ev,
                 encode_chunk_size=10_000,
                 n_components=5,
                 seed=0,
@@ -1253,7 +1260,6 @@ def test_text_default_max_sources_16_and_richness_ordering():
         entity_key="uid",
         entity_table="users",
         last_train_cutoff=cutoff,
-        train_count=n,
         max_sources=DEFAULT_MAX_SOURCES,
         max_cols_per_table=6,
         filter_target_names=False,
@@ -1264,16 +1270,18 @@ def test_text_default_max_sources_16_and_richness_ordering():
     assert sources[1]["text_score"] > sources[2]["text_score"]
 
 
-def test_stage2_unified_hop3_cap_and_no_500k_train_count_switch(monkeypatch):
-    """Stage 2: one LARGE_EVENT_TABLE_ROWS=3M limit governs hop-3, E2 and latest-only text; train_count > 500k no longer disables them."""
+def test_uniform_pipeline_has_no_table_size_or_train_count_switch(monkeypatch):
+    """Uniform v0.1.2 recipe: no LARGE_EVENT_TABLE_ROWS switch, no 3-hop/e2all, and 1 latest text per source."""
     from toqan_ds import dfs_v3, text_features, world
+    from toqan_ds.world import Snapshot, infer_snapshot_spec
 
-    assert world.LARGE_EVENT_TABLE_ROWS == 3_000_000
-    assert dfs_v3.LARGE_EVENT_TABLE_ROWS is world.LARGE_EVENT_TABLE_ROWS
-    assert text_features.LARGE_EVENT_TABLE_ROWS is world.LARGE_EVENT_TABLE_ROWS
-    assert not hasattr(dfs_v3, "V3_MAX_3HOP_TABLE_ROWS")
-    assert not hasattr(dfs_v3, "V3_MAX_3HOP_BRIDGE_ROWS")
-    assert not hasattr(dfs_v3, "V3_MAX_3HOP_TARGET_ROWS")
+    assert not hasattr(world, "LARGE_EVENT_TABLE_ROWS")
+    assert not hasattr(dfs_v3, "LARGE_EVENT_TABLE_ROWS")
+    assert not hasattr(text_features, "LARGE_EVENT_TABLE_ROWS")
+    assert not hasattr(dfs_v3, "V3_MAX_3HOP_TARGETS")
+    assert not hasattr(dfs_v3, "V3_MAX_3HOP_NUM_COLS")
+    assert not hasattr(dfs_v3, "_discover_hop3_specs")
+    assert text_features.DEFAULT_MAX_CHILD_EVENTS_PER_ROW == 1
 
     rng = np.random.default_rng(7)
     n_u = 30
@@ -1329,80 +1337,81 @@ def test_stage2_unified_hop3_cap_and_no_500k_train_count_switch(monkeypatch):
         max_features=None,
     )
 
-    # train_count > 500_000 must NOT disable hop3_specs or enable_e2_all
+    res_small_train = build_dfs_features(ex, tables, train_count=n_u, **common)
     res_big_train = build_dfs_features(ex, tables, train_count=600_000, **common)
-    targets_big = {sp["target_table"] for sp in res_big_train.plan["hop3_specs"]}
-    assert {"scores", "badges"}.issubset(targets_big)
-    by_child = {ch["table"]: ch for ch in res_big_train.plan["children"]}
-    assert by_child["memberships"]["enable_e2_all"] is True
-    assert by_child["scores"]["enable_e2_all"] is True
-    assert by_child["badges"]["enable_e2_all"] is True
 
-    # LARGE_EVENT_TABLE_ROWS=50 skips scores (60 > 50) as target & E2, keeps memberships (40) & badges (20)
-    monkeypatch.setattr(dfs_v3, "LARGE_EVENT_TABLE_ROWS", 50)
-    res_cap50 = build_dfs_features(ex, tables, train_count=n_u, **common)
-    by_child_50 = {ch["table"]: ch for ch in res_cap50.plan["children"]}
-    assert by_child_50["memberships"]["enable_e2_all"] is True
-    assert by_child_50["scores"]["enable_e2_all"] is False
-    assert by_child_50["badges"]["enable_e2_all"] is True
-    targets_50 = {sp["target_table"] for sp in res_cap50.plan["hop3_specs"]}
-    assert targets_50 == {"badges"}
+    for res in (res_small_train, res_big_train):
+        assert "hop3_specs" not in res.plan
+        all_cols = {*res.plan["kept_columns"], *res.dropped}
+        assert not any(c.startswith("h3__") for c in all_cols)
+        assert not any("e2all_" in c for c in all_cols)
+        for ch in res.plan["children"]:
+            assert "enable_e2_all" not in ch
+    assert res_small_train.plan["kept_columns"] == res_big_train.plan["kept_columns"]
 
-    # LARGE_EVENT_TABLE_ROWS=30 skips memberships (40 > 30) as bridge & E2 -> no hop3_specs despite badges (20)
-    monkeypatch.setattr(dfs_v3, "LARGE_EVENT_TABLE_ROWS", 30)
-    res_cap30 = build_dfs_features(ex, tables, train_count=n_u, **common)
-    by_child_30 = {ch["table"]: ch for ch in res_cap30.plan["children"]}
-    assert by_child_30["memberships"]["enable_e2_all"] is False
-    assert by_child_30["scores"]["enable_e2_all"] is False
-    assert by_child_30["badges"]["enable_e2_all"] is True
-    assert res_cap30.plan["hop3_specs"] == []
-
-
-def test_stage2_text_fast_latest_only_depends_on_event_table_size_not_train_count(monkeypatch):
-    """Stage 2: fast_latest_only is gated solely by len(frame) > LARGE_EVENT_TABLE_ROWS, not train_count > 500_000."""
-    from toqan_ds import text_features
-    from toqan_ds.world import Snapshot, infer_snapshot_spec
-
+    # Text source discovery & extraction are uniform across event-table sizes (no fast_latest_only switch)
     n = 40
-    base = pd.Timestamp("2024-01-01")
-    cutoff = pd.Timestamp("2024-06-01")
-    users = pd.DataFrame({"uid": np.arange(n)})
     topics = pd.DataFrame({
         "tid": np.arange(n),
         "title": [f"discussion forum topic header number {i} covering technical design" for i in range(n)],
     })
     posts = pd.DataFrame({
-        "pid": np.arange(n),
-        "uid": np.arange(n),
-        "tid": np.arange(n),
-        "ts": [base + pd.Timedelta(days=i % 30) for i in range(n)],
-        "body": [f"detailed community question body number {i} explaining relational query performance" for i in range(n)],
+        "pid": np.arange(n * 2),
+        "uid": np.concatenate([np.arange(n), np.arange(n)]),
+        "tid": np.concatenate([np.arange(n), np.arange(n)]),
+        "ts": [base + pd.Timedelta(days=int(d)) for d in ([10] * n + [25] * n)],
+        "body": [
+            f"early post {i} explaining relational query basics"
+            for i in range(n)
+        ] + [
+            f"latest detailed community question body number {i} explaining duck db indexing"
+            for i in range(n)
+        ],
     })
-    tables = {"users": users, "topics": topics, "posts": posts}
+    t_tables = {"users": pd.DataFrame({"uid": np.arange(n)}), "topics": topics, "posts": posts}
     spec = infer_snapshot_spec(
-        tables,
+        t_tables,
         {"posts": "ts"},
         key_columns=["uid"],
         primary_keys={"users": "uid", "topics": "tid", "posts": "pid"},
         foreign_keys={"posts": {"uid": "users", "tid": "topics"}},
     )
-    snap = Snapshot(spec, tables)
-
-    # Small event table (40 <= 3M) with huge train_count (600k > 500k) -> fast_latest_only must stay False
-    sources_big_train = text_features._discover_text_sources(
-        snap,
+    snap_small = Snapshot(spec, t_tables)
+    sources_small = text_features._discover_text_sources(
+        snap_small,
         entity_key="uid",
         entity_table="users",
         last_train_cutoff=cutoff,
-        train_count=600_000,
         max_sources=16,
         max_cols_per_table=6,
     )
-    by_name = {s["name"]: s for s in sources_big_train}
-    assert by_name["posts"]["fast_latest_only"] is False
-    assert by_name["posts__topics"]["fast_latest_only"] is False
+    for src in sources_small:
+        assert "fast_latest_only" not in src
 
-    # Huge event table (> 3M) with small train_count (100) -> fast_latest_only must be True for child & 2-hop parent
+    # Default build_text_features extracts strictly 1 latest pre-cutoff text per row
+    ex_txt = pd.DataFrame({"row_id": np.arange(n), "uid": np.arange(n), "cutoff": cutoff})
+    res_txt = build_text_features(
+        ex_txt,
+        t_tables,
+        cutoff_column="cutoff",
+        time_columns={"posts": "ts"},
+        key_columns=["uid"],
+        entity_table="users",
+        primary_keys={"users": "uid", "topics": "tid", "posts": "pid"},
+        foreign_keys={"posts": {"uid": "users", "tid": "topics"}},
+        train_count=n,
+        backend="tfidf",
+        n_components=4,
+        seed=0,
+    )
+    assert res_txt.plan["max_events_per_row"] == 1
+    expected_latest_lens = np.array(
+        [len(f"latest detailed community question body number {i} explaining duck db indexing") for i in range(n)],
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(res_txt.features["txt__posts__char_len"].to_numpy(), expected_latest_lens)
+
+    # Huge event table proxy (> 3M rows) produces identical source discovery plan
     class _LargeFrameProxy:
         columns = posts.columns
 
@@ -1416,19 +1425,24 @@ def test_stage2_text_fast_latest_only_depends_on_event_table_size_not_train_coun
             [("title", 10.0)] if "title" in frame.columns else []
         ),
     )
-    snap_large = Snapshot(spec, {"users": users, "topics": topics, "posts": _LargeFrameProxy()})
-    sources_big_table = text_features._discover_text_sources(
+    sources_small_mock = text_features._discover_text_sources(
+        snap_small,
+        entity_key="uid",
+        entity_table="users",
+        last_train_cutoff=cutoff,
+        max_sources=16,
+        max_cols_per_table=6,
+    )
+    snap_large = Snapshot(spec, {"users": t_tables["users"], "topics": topics, "posts": _LargeFrameProxy()})
+    sources_large_mock = text_features._discover_text_sources(
         snap_large,
         entity_key="uid",
         entity_table="users",
         last_train_cutoff=cutoff,
-        train_count=100,
         max_sources=16,
         max_cols_per_table=6,
     )
-    by_name_big = {s["name"]: s for s in sources_big_table}
-    assert by_name_big["posts"]["fast_latest_only"] is True
-    assert by_name_big["posts__topics"]["fast_latest_only"] is True
+    assert sources_small_mock == sources_large_mock
 
 
 

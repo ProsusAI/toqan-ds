@@ -43,7 +43,6 @@ import pandas as pd
 from pandas.api.types import is_numeric_dtype
 
 from .world import (
-    LARGE_EVENT_TABLE_ROWS,
     Snapshot,
     evenly_spaced_positions,
     infer_snapshot_spec,
@@ -67,8 +66,6 @@ V3_MAX_PARENT_COLS = 8
 V3_MAX_ENUM_COLS = 12
 V3_MAX_ENUM_VALS = 5
 V3_ENUM_MAX_DISTINCT = 8
-V3_MAX_3HOP_TARGETS = 4
-V3_MAX_3HOP_NUM_COLS = 2
 V3_MAX_STATIC_GRAPH_EVENTS = 4
 V3_PEER_MIN_UNIQUE = 2
 V3_PEER_MAX_UNIQUE = 2000
@@ -741,76 +738,6 @@ def _discover_static_graph_tables(
     return graphs
 
 
-def _discover_hop3_specs(
-    snap: Snapshot,
-    children_plan: list[dict[str, Any]],
-    entity_table: str | None,
-    *,
-    last_train_cutoff: pd.Timestamp | None = None,
-) -> list[dict[str, Any]]:
-    """Discover 3-hop bridge-sibling target profiles (A <- Bridge -> B <- Bridge -> A' <- TargetE).
-
-    Strictly causal via ``ts = GREATEST(Bridge.time, TargetE.time)`` and ``ex.seed_time > ts``.
-    """
-    if len(children_plan) < 2:
-        return []
-    # Candidate target child tables E on A (prefer numeric-rich non-entity timed child tables)
-    target_scored: list[tuple[int, int, str, str, dict[str, Any]]] = []
-    for ch in children_plan:
-        tname = ch["table"]
-        if entity_table and tname == entity_table:
-            continue
-        n_rows = len(snap.frames[tname])
-        if n_rows > LARGE_EVENT_TABLE_ROWS:
-            continue
-        raw_num_cols = sorted(c for c, k in ch["columns"].items() if k == "number")
-        if len(raw_num_cols) > V3_MAX_3HOP_NUM_COLS:
-            tsub = _sample_pre_cutoff(snap.frames[tname], ch["time"], last_train_cutoff, max_rows=50_000)
-            num_cols = _rank_numeric_columns(tsub, raw_num_cols, limit=V3_MAX_3HOP_NUM_COLS)
-        else:
-            num_cols = raw_num_cols
-        # Skip pure 1-to-1 metadata tables with 0 numerics unless they are sparse outcome tables
-        if not num_cols and n_rows == 0:
-            continue
-        target_scored.append((-len(num_cols), -n_rows, tname, ch["link"], {
-            "table": tname,
-            "link": ch["link"],
-            "time": ch["time"],
-            "numbers": num_cols,
-        }))
-    target_scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-    targets = [t[4] for t in target_scored[:V3_MAX_3HOP_TARGETS]]
-    if not targets:
-        return []
-
-    specs: list[dict[str, Any]] = []
-    for c_idx, ch in enumerate(children_plan):
-        b_tbl = ch["table"]
-        if len(snap.frames[b_tbl]) > LARGE_EVENT_TABLE_ROWS:
-            continue
-        for p_idx, pinfo in enumerate(ch.get("parents", ())):
-            pname = pinfo["table"]
-            if entity_table and pname == entity_table:
-                continue
-            for tgt in targets:
-                if tgt["table"] == b_tbl:
-                    continue
-                specs.append({
-                    "child_idx": c_idx,
-                    "parent_idx": p_idx,
-                    "bridge_table": b_tbl,
-                    "bridge_link": ch["link"],
-                    "bridge_time": ch["time"],
-                    "other_link": pinfo["link"],
-                    "parent_table": pname,
-                    "target_table": tgt["table"],
-                    "target_link": tgt["link"],
-                    "target_time": tgt["time"],
-                    "target_numbers": tgt["numbers"],
-                })
-    return specs
-
-
 def _build_child_peer_standing_spec(
     cframe: pd.DataFrame,
     link: str,
@@ -1206,15 +1133,9 @@ def _materialize_asof_streams(
                     in_e2.append(f"avg({val_e}) AS lv_{k}")
                     in_e2.append(f"sum({val_e}) AS sv_{k}")
                     in_e2.append(f"count({val_e}) AS nn_{k}")
-                    in_e2.append(f"min({val_e}) AS mn_{k}")
-                    in_e2.append(f"max({val_e}) AS mx_{k}")
-                    in_e2.append(f"sum(CASE WHEN {val_e} > 0 THEN 1 ELSE 0 END) AS pos_{k}")
                     out_e2.append(f"lv_{k} AS last_val_{k}")
                     out_e2.append(f"sum(sv_{k}) OVER (PARTITION BY bk ORDER BY ts) AS cum_sv_{k}")
                     out_e2.append(f"sum(nn_{k}) OVER (PARTITION BY bk ORDER BY ts) AS cum_nn_{k}")
-                    out_e2.append(f"min(mn_{k}) OVER (PARTITION BY bk ORDER BY ts) AS cum_min_{k}")
-                    out_e2.append(f"max(mx_{k}) OVER (PARTITION BY bk ORDER BY ts) AS cum_max_{k}")
-                    out_e2.append(f"sum(pos_{k}) OVER (PARTITION BY bk ORDER BY ts) AS cum_pos_{k}")
                 in_e2_s = (", " + ", ".join(in_e2)) if in_e2 else ""
                 out_e2_s = (", " + ", ".join(out_e2)) if out_e2 else ""
                 con.execute(
@@ -1228,62 +1149,6 @@ def _materialize_asof_streams(
                     f")"
                 )
                 created.append(e2_stream_tbl)
-
-    # 3-hop bridge-sibling target streams (A <- Bridge -> B <- Bridge -> A' <- TargetE)
-    for h_idx, hspec in enumerate(plan.get("hop3_specs", ())):
-        h3_tbl = f"__hop3_stream_{h_idx}"
-        if not _want(h3_tbl):
-            continue
-        b_tbl = hspec["bridge_table"]
-        b_link = hspec["bridge_link"]
-        b_time = hspec["bridge_time"]
-        other_link = hspec["other_link"]
-        t_tbl = hspec["target_table"]
-        t_link = hspec["target_link"]
-        t_time = hspec["target_time"]
-        t_nums: list[str] = list(hspec.get("target_numbers", ()))
-
-        e_in = []
-        j_in = []
-        w_out = []
-        for k, col in enumerate(t_nums):
-            val_e = f"TRY_CAST({_quote(col)} AS DOUBLE)"
-            e_in.append(f"sum({val_e}) AS esv_{k}")
-            e_in.append(f"count({val_e}) AS enn_{k}")
-            j_in.append(f"sum(ea.esv_{k}) AS sv_{k}")
-            j_in.append(f"sum(ea.enn_{k}) AS nn_{k}")
-            w_out.append(f"sum(sv_{k}) OVER (PARTITION BY bk ORDER BY ts) AS cum_sv_{k}")
-            w_out.append(f"sum(nn_{k}) OVER (PARTITION BY bk ORDER BY ts) AS cum_nn_{k}")
-        e_in_s = (", " + ", ".join(e_in)) if e_in else ""
-        j_in_s = (", " + ", ".join(j_in)) if j_in else ""
-        w_out_s = (", " + ", ".join(w_out)) if w_out else ""
-        con.execute(
-            f"CREATE OR REPLACE TEMP TABLE {h3_tbl} AS\n"
-            f"SELECT bk, ts,\n"
-            f"  sum(en) OVER (PARTITION BY bk ORDER BY ts) AS cum_e_cnt,\n"
-            f"  sum(ee) OVER (PARTITION BY bk ORDER BY ts) AS cum_e_ent{w_out_s}\n"
-            f"FROM (\n"
-            f"  SELECT b.{_quote(other_link)} AS bk,\n"
-            f"    GREATEST(b.{_quote(b_time)}, ea.ets) AS ts,\n"
-            f"    sum(ea.en) AS en,\n"
-            f"    count(*) AS ee{j_in_s}\n"
-            f"  FROM (\n"
-            f"    SELECT {_quote(b_link)} AS ak, {_quote(other_link)}, min({_quote(b_time)}) AS {_quote(b_time)}\n"
-            f"    FROM {_quote(b_tbl)}\n"
-            f"    WHERE {_quote(b_link)} IS NOT NULL AND {_quote(other_link)} IS NOT NULL\n"
-            f"      AND {_quote(b_time)} IS NOT NULL AND {_quote(b_time)} < {ts_lit}\n"
-            f"    GROUP BY {_quote(b_link)}, {_quote(other_link)}\n"
-            f"  ) b\n"
-            f"  JOIN (\n"
-            f"    SELECT {_quote(t_link)} AS ak, {_quote(t_time)} AS ets, count(*) AS en{e_in_s}\n"
-            f"    FROM {_quote(t_tbl)}\n"
-            f"    WHERE {_quote(t_link)} IS NOT NULL AND {_quote(t_time)} IS NOT NULL AND {_quote(t_time)} < {ts_lit}\n"
-            f"    GROUP BY {_quote(t_link)}, {_quote(t_time)}\n"
-            f"  ) ea ON ea.ak = b.ak\n"
-            f"  GROUP BY b.{_quote(other_link)}, GREATEST(b.{_quote(b_time)}, ea.ets)\n"
-            f")"
-        )
-        created.append(h3_tbl)
 
     # Static graph neighbor activity streams (strictly pre-cutoff ASOF streams on neighbor entities)
     for g_idx, gspec in enumerate(plan.get("static_graphs", ())):
@@ -1484,30 +1349,6 @@ def _compile_dfs_v3_steps(
     child_table_counts: dict[str, int] = {}
     for ch in children:
         child_table_counts[ch["table"]] = child_table_counts.get(ch["table"], 0) + 1
-
-    hop3_specs: list[dict[str, Any]] = list(plan.get("hop3_specs", ()))
-    hop3_needed_pairs: set[tuple[int, int]] = {
-        (int(h["child_idx"]), int(h["parent_idx"])) for h in hop3_specs
-    }
-    materialized_all_b: set[tuple[int, int]] = set()
-
-    def _ensure_all_b_tables(c_idx: int, p_idx: int, cname: str, link: str, t_ref: str, other_link: str) -> None:
-        if (c_idx, p_idx) in materialized_all_b:
-            return
-        materialized_all_b.add((c_idx, p_idx))
-        steps.append((
-            f"bpe_all_{c_idx}_{p_idx}",
-            f"SELECT DISTINCT ex.row_id, ex.seed_time, c.{_quote(other_link)} AS bk\n"
-            f"FROM ex\n"
-            f"JOIN {_quote(cname)} c\n"
-            f"  ON c.{_quote(link)} = ex.entity_key\n"
-            f" AND {t_ref} < ex.seed_time\n"
-            f"WHERE c.{_quote(other_link)} IS NOT NULL",
-        ))
-        steps.append((
-            f"bpk_all_{c_idx}_{p_idx}",
-            f"SELECT DISTINCT seed_time, bk FROM bpe_all_{c_idx}_{p_idx}",
-        ))
 
     # Timed child tables: P1 + P2 + P3
     for idx, child in enumerate(children):
@@ -2107,15 +1948,9 @@ def _compile_dfs_v3_steps(
                 _add_select(f"{q}last_b_mean_{col}_life", f"{lb_cte}.lb_num_mean_{k}")
                 _add_select(f"{q}last_b_mean_{col}_{pop_w}d", f"{lb_cte}.lb_num_rec_{k}")
 
-            # 1b) Secondary 2-hop timed tables B <- E2 via A's last_B AND across ALL connected Bs
+            # 1b) Secondary 2-hop timed tables B <- E2 via A's last_B
             extra_tables_list = list(pinfo.get("extra_tables", ()))
             extra_table_counts = Counter(e2["table"] for e2 in extra_tables_list)
-            need_all_b = (
-                bool(extra_tables_list and child.get("enable_e2_all", True))
-                or ((idx, p_idx) in hop3_needed_pairs)
-            )
-            if need_all_b:
-                _ensure_all_b_tables(idx, p_idx, cname, link, t_ref, other_link)
 
             for e2_idx, e2 in enumerate(extra_tables_list):
                 e2_tbl = e2["table"]
@@ -2150,63 +1985,6 @@ def _compile_dfs_v3_steps(
                 for k, col in enumerate(e2_nums):
                     _add_select(f"{eq}e2_last_{col}", f"{e2_cte}.e2_last_{k}")
                     _add_select(f"{eq}e2_mean_{col}_{pop_w}d", f"{e2_cte}.e2_rec_{k}")
-
-                # All-connected-B aggregation of E2 (strictly pre-cutoff on both C and E2)
-                if child.get("enable_e2_all", True):
-                    e2p = f"e2p_{idx}_{p_idx}_{e2_idx}"
-                    e2all = f"e2all_{idx}_{p_idx}_{e2_idx}"
-                    p_sel = []
-                    a_aggs = [
-                        "avg(p.cnt) AS avg_cnt",
-                        "sum(p.cnt) AS sum_cnt",
-                        "avg(CASE WHEN p.cnt > 0 THEN 1.0 ELSE 0.0 END) AS has_share",
-                    ]
-                    for k, col in enumerate(e2_nums):
-                        p_sel.append(f"(en.cum_sv_{k} / nullif(CAST(en.cum_nn_{k} AS DOUBLE), 0.0)) AS m_{k}")
-                        p_sel.append(f"coalesce(en.cum_sv_{k}, 0.0) AS s_{k}")
-                        p_sel.append(f"en.cum_min_{k} AS mn_{k}")
-                        p_sel.append(f"en.cum_max_{k} AS mx_{k}")
-                        p_sel.append(
-                            f"(CAST(en.cum_pos_{k} AS DOUBLE) / nullif(CAST(en.cum_nn_{k} AS DOUBLE), 0.0)) AS pr_{k}"
-                        )
-                        a_aggs.append(f"avg(p.m_{k}) AS all_mean_{k}")
-                        a_aggs.append(f"sum(p.s_{k}) AS all_sum_{k}")
-                        a_aggs.append(f"min(p.mn_{k}) AS all_min_{k}")
-                        a_aggs.append(f"max(p.mx_{k}) AS all_max_{k}")
-                        a_aggs.append(f"avg(p.pr_{k}) AS all_posr_{k}")
-                    p_extra = (",\n  " + ",\n  ".join(p_sel)) if p_sel else ""
-                    steps.append((
-                        e2p,
-                        f"SELECT\n"
-                        f"  k.seed_time, k.bk,\n"
-                        f"  CAST(coalesce(en.cum_cnt, 0) AS DOUBLE) AS cnt{p_extra}\n"
-                        f"FROM bpk_all_{idx}_{p_idx} k\n"
-                        f"ASOF LEFT JOIN {e2_stream} en ON en.bk = k.bk AND k.seed_time > en.ts",
-                    ))
-                    steps.append((
-                        e2all,
-                        "SELECT e.row_id,\n  "
-                        + ",\n  ".join(a_aggs)
-                        + f"\nFROM bpe_all_{idx}_{p_idx} e\n"
-                        f"LEFT JOIN {e2p} p ON p.seed_time = e.seed_time AND p.bk = e.bk\n"
-                        f"GROUP BY e.row_id",
-                    ))
-                    joins.append((e2all, f"LEFT JOIN {e2all} ON {e2all}.row_id = ex.row_id"))
-                    for col_a, suf in (
-                        ("avg_cnt", "e2all_mean_cnt"),
-                        ("sum_cnt", "e2all_sum_cnt"),
-                        ("has_share", "e2all_has_share"),
-                    ):
-                        _add_select(f"{eq}{suf}", f"{e2all}.{col_a}")
-                    for k, col in enumerate(e2_nums):
-                        for col_a, suf in (
-                            (f"all_mean_{k}", f"e2all_mean_{col}"),
-                            (f"all_sum_{k}", f"e2all_sum_{col}"),
-                            (f"all_min_{k}", f"e2all_min_{col}"),
-                            (f"all_max_{k}", f"e2all_max_{col}"),
-                            (f"all_posr_{k}", f"e2all_pos_rate_{col}"),
-                        ):
-                            _add_select(f"{eq}{suf}", f"{e2all}.{col_a}")
 
             # 2) Bipartite aggregation over A's recent events [cutoff - pop_w, cutoff)
             # Precompute B profile ONCE per unique (seed_time, bk) appearing in A's recent edges
@@ -2368,79 +2146,6 @@ def _compile_dfs_v3_steps(
                 joins.append((d2, f"LEFT JOIN {d2} ON {d2}.row_id = ex.row_id"))
                 for alias_name, outer_expr, is_num in d2_selects:
                     select_specs.append((alias_name, outer_expr, is_num))
-
-    # --- P3-3hop: Bridge-Sibling Historical Target Profiles (A <- Bridge -> B <- Bridge -> A' <- TargetE) ---
-    hop3_name_counts = Counter(
-        (h["bridge_table"], h["parent_table"], h["target_table"]) for h in hop3_specs
-    )
-    for h_idx, hspec in enumerate(hop3_specs):
-        c_idx = int(hspec["child_idx"])
-        p_idx = int(hspec["parent_idx"])
-        b_tbl = hspec["bridge_table"]
-        p_tbl = hspec["parent_table"]
-        t_tbl = hspec["target_table"]
-        t_nums: list[str] = list(hspec.get("target_numbers", ()))
-        stream_h3 = f"__hop3_stream_{h_idx}"
-        stream_bp = f"__bp_stream_{c_idx}_{p_idx}"
-
-        h3p = f"h3p_{h_idx}"
-        h3a = f"h3a_{h_idx}"
-        hp_sel = [
-            "CAST(coalesce(hn.cum_e_cnt, 0) AS DOUBLE) / nullif(CAST(coalesce(bp.cum_cnt, 0) AS DOUBLE), 0.0) AS rate_cnt",
-            "CAST(coalesce(hn.cum_e_ent, 0) AS DOUBLE) / nullif(CAST(coalesce(bp.cum_cnt, 0) AS DOUBLE), 0.0) AS rate_ent",
-        ]
-        ha_aggs = [
-            "avg(p.rate_cnt) AS avg_rate_cnt",
-            "max(p.rate_cnt) AS max_rate_cnt",
-            "avg(p.rate_ent) AS avg_rate_ent",
-        ]
-        for k, col in enumerate(t_nums):
-            hp_sel.append(
-                f"coalesce(hn.cum_sv_{k}, 0.0) / nullif(CAST(coalesce(bp.cum_cnt, 0) AS DOUBLE), 0.0) AS per_b_{k}"
-            )
-            hp_sel.append(
-                f"(hn.cum_sv_{k} / nullif(CAST(hn.cum_nn_{k} AS DOUBLE), 0.0)) AS mean_v_{k}"
-            )
-            ha_aggs.append(f"avg(p.per_b_{k}) AS avg_per_b_{k}")
-            ha_aggs.append(f"max(p.per_b_{k}) AS max_per_b_{k}")
-            ha_aggs.append(f"avg(p.mean_v_{k}) AS avg_mean_v_{k}")
-        steps.append((
-            h3p,
-            "SELECT k.seed_time, k.bk,\n  "
-            + ",\n  ".join(hp_sel)
-            + f"\nFROM bpk_all_{c_idx}_{p_idx} k\n"
-            f"ASOF LEFT JOIN {stream_h3} hn ON hn.bk = k.bk AND k.seed_time > hn.ts\n"
-            f"ASOF LEFT JOIN {stream_bp} bp ON bp.bk = k.bk AND k.seed_time > bp.ts",
-        ))
-        steps.append((
-            h3a,
-            "SELECT e.row_id,\n  "
-            + ",\n  ".join(ha_aggs)
-            + f"\nFROM bpe_all_{c_idx}_{p_idx} e\n"
-            f"LEFT JOIN {h3p} p ON p.seed_time = e.seed_time AND p.bk = e.bk\n"
-            f"GROUP BY e.row_id",
-        ))
-        joins.append((h3a, f"LEFT JOIN {h3a} ON {h3a}.row_id = ex.row_id"))
-        hq = f"h3__{b_tbl}__{p_tbl}__{t_tbl}__"
-        if hop3_name_counts[(b_tbl, p_tbl, t_tbl)] > 1:
-            # Same three tables joined through different FKs: name every FK on the path
-            hq = (
-                f"h3__{b_tbl}__{hspec['bridge_link']}__{hspec['other_link']}__{p_tbl}"
-                f"__{t_tbl}__{hspec['target_link']}__"
-            )
-        for col_a, suf in (
-            ("avg_rate_cnt", "mean_per_parent_cnt"),
-            ("max_rate_cnt", "max_per_parent_cnt"),
-            ("avg_rate_ent", "mean_parent_ent_rate"),
-        ):
-            _add_select(f"{hq}{suf}", f"{h3a}.{col_a}")
-        for k, col in enumerate(t_nums):
-            for col_a, suf in (
-                (f"avg_per_b_{k}", f"mean_per_parent_{col}"),
-                (f"max_per_b_{k}", f"max_per_parent_{col}"),
-                (f"avg_mean_v_{k}", f"mean_val_{col}"),
-            ):
-                _add_select(f"{hq}{suf}", f"{h3a}.{col_a}")
 
     # --- Static Graph / Association Tables + Strictly Pre-Cutoff Neighbor Activity ---
     for g_idx, gspec in enumerate(plan.get("static_graphs", ())):
@@ -2974,14 +2679,12 @@ def _v3_feature_family(col: str) -> str:
     tail = parts[-1]
     if parts[0] == "peer":
         return "p4_peer"
-    if parts[0] == "h3":
-        return "p3_hop3"
     if parts[0] == "graph":
         return "p3_graph"
     if tail.startswith("enum_"):
         return "p1_enum"
     if len(parts) >= 3:
-        if "e2all_" in tail or "e2_" in tail:
+        if "e2_" in tail:
             return "p3_e2"
         if "last_b_" in tail or tail.startswith(("b_", "mean_b_", "std_b_", "max_b_")):
             return "p3_bipartite"
@@ -3444,13 +3147,9 @@ def build_dfs_v3_features(
             "mnar_num_cols": mnar_num_cols,
             "enum_cols": enum_cols,
             "peer_standing": peer_standing,
-            "enable_e2_all": len(snap.frames[cname]) <= LARGE_EVENT_TABLE_ROWS,
             "parents": parents_plan,
         })
 
-    hop3_specs = _discover_hop3_specs(
-        snap, children_plan, entity_table, last_train_cutoff=last_train_cutoff
-    )
     static_graphs = _discover_static_graph_tables(
         snap,
         entity_key=entity_key,
@@ -3483,7 +3182,6 @@ def build_dfs_v3_features(
         "calendar": calendar,
         "entity_lookups": entity_lookups_plan,
         "children": children_plan,
-        "hop3_specs": hop3_specs,
         "static_graphs": static_graphs,
         "peer_cohorts": peer_cohorts,
         "float32_output": bool(float32_output),

@@ -177,7 +177,7 @@ def test_text_shared_source_name_fails_loudly():
 
 
 def test_dfs_paths_that_differ_only_by_foreign_key_are_all_kept(caplog):
-    """2-hop parents and hop-3 paths over the same tables but different FKs both survive."""
+    """1-hop child and 2-hop parent paths over the same tables but different FKs all survive."""
     rng = np.random.default_rng(4)
     n, m = 40, 200
     tables = {
@@ -221,8 +221,9 @@ def test_dfs_paths_that_differ_only_by_foreign_key_are_all_kept(caplog):
     built = {*res.plan["kept_columns"], *res.dropped}
     for fk in ("from_sid", "to_sid"):
         assert f"trips__{fk}__shops__mean_size_life" in built
-        for target in ("giver", "taker"):
-            assert f"h3__trips__uid__{fk}__shops__gifts__{target}__mean_per_parent_cnt" in built
+    for target in ("giver", "taker"):
+        assert f"gifts__{target}__count_28d" in built
+    assert not any(c.startswith("h3__") for c in built)
     replay = apply_dfs_plan(res.plan, ex, tables)
     pd.testing.assert_frame_equal(replay, res.features, check_dtype=False, rtol=1e-5)
 
@@ -303,13 +304,19 @@ def test_dfs_two_hop_event_table_is_joined_through_every_foreign_key():
         max_features=None,
         preset="v3",
     )
-    want = [f"comments__posts__links__{fk}__e2all_sum_cnt" for fk in ("src", "dst")]
+    want = [f"comments__posts__links__{fk}__e2_life_cnt" for fk in ("src", "dst")]
     out = apply_dfs_plan({**res.plan, "kept_columns": want}, ex, tables)
-    visited = tables["comments"][["uid", "pid"]].drop_duplicates()
+    last_post = (
+        tables["comments"]
+        .assign(_k=tables["comments"]["cid"].astype(str))
+        .sort_values(["ts", "_k"])
+        .groupby("uid")["pid"]
+        .last()
+    )
     for fk, col in zip(("src", "dst"), want):
         per_post = tables["links"][fk].value_counts()
-        expected = visited["pid"].map(per_post).fillna(0).groupby(visited["uid"]).sum()
-        np.testing.assert_allclose(out[col].fillna(0), ex["uid"].map(expected).fillna(0))
+        expected = ex["uid"].map(last_post).map(per_post).fillna(0)
+        np.testing.assert_allclose(out[col].fillna(0), expected)
 
 
 def test_dfs_graph_neighbour_events_use_every_foreign_key():

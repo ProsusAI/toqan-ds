@@ -142,6 +142,40 @@ def test_blocking_gates_exclude_noisy_model_gates():
     assert G.gate_list_metadata(spec)["status"] == "skip"
 
 
+def test_leakage_canary_catches_leak_in_table_linked_only_through_a_parent():
+    """``items`` has no customer column: its rows reach the sampled customers through ``orders``."""
+    n = 200
+    ids = np.arange(n)
+    past = pd.Timestamp("2025-02-01 12:00")
+    cutoff = pd.Timestamp("2025-03-01")
+    ex = pd.DataFrame({"row_id": ids, "customer_id": ids, "cutoff": cutoff})
+    tables = {
+        # customers sampled by the canary come first in examples but last in the event tables
+        "orders": pd.DataFrame({"order_id": ids, "customer_id": ids[::-1], "order_time": past}),
+        "items": pd.DataFrame({"item_id": ids, "order_id": ids, "item_time": past, "weight": 1.0}),
+    }
+
+    def build(op):
+        def inner(sub: pd.DataFrame, tbls: dict[str, pd.DataFrame]) -> pd.DataFrame:
+            orders = tbls["orders"][tbls["orders"]["order_time"] < cutoff]
+            items = tbls["items"][op(tbls["items"]["item_time"], cutoff)]
+            weight = items.merge(orders, on="order_id").groupby("customer_id")["weight"].sum()
+            return pd.DataFrame({
+                "row_id": sub["row_id"].to_numpy(),
+                "weight": sub["customer_id"].map(weight).fillna(0.0).to_numpy(),
+            })
+
+        return inner
+
+    kwargs = dict(
+        cutoff_column="cutoff",
+        time_columns={"orders": "order_time", "items": "item_time"},
+        entity_key="customer_id",
+    )
+    assert verify_no_future_leakage(build(pd.Series.lt), ex, tables, **kwargs).passed
+    assert not verify_no_future_leakage(build(pd.Series.le), ex, tables, **kwargs).passed
+
+
 def test_run_agent_gates_accepts_deprecated_shuffled_tol_and_dfs_kwargs():
     from toqan_ds.verify import run_agent_gates
     from toqan_ds.world import Snapshot, SnapshotSpec, TaskSpec

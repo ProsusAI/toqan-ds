@@ -31,11 +31,28 @@ FUTURE_OFFSETS = (
 )
 
 
-def _head(snap: Snapshot, table: str, n: int, link: str | None = None, keys: list | None = None) -> pd.DataFrame:
+def _entity_link(snap: Snapshot, spec: TaskSpec, table: str) -> str | None:
+    columns = snap.frames[table].columns
+    link = next((c for c, tgt in snap.spec.tables[table].links.items() if tgt == spec.entity and c in columns), None)
+    return spec.entity_key if link is None and spec.entity_key in columns else link
+
+
+def _entity_rows(
+    snap: Snapshot, spec: TaskSpec, table: str, keys: list, seen: tuple[str, ...] = ()
+) -> pd.DataFrame | None:
+    """Rows of ``table`` that belong to ``keys``, directly or through parent tables (``None`` if unrelated)."""
     frame = snap.frames[table]
-    if link and keys is not None:
-        return frame[frame[link].isin(list(keys))].head(int(n)).copy()
-    return frame.head(int(n)).copy()
+    link = _entity_link(snap, spec, table)
+    if link:
+        return frame[frame[link].isin(list(keys))]
+    for col, parent in snap.spec.tables[table].links.items():
+        parent_key = snap.spec.tables[parent].key
+        if parent in seen or parent_key is None or col not in frame.columns:
+            continue
+        rows = _entity_rows(snap, spec, parent, keys, (*seen, table))
+        if rows is not None:
+            return frame[frame[col].isin(rows[parent_key])]
+    return None
 
 
 def _safe_set_extreme(df: pd.DataFrame, col: str, extreme_value: float) -> None:
@@ -69,12 +86,9 @@ def plant_future_rows(
         if t.static:
             continue
         frame = snap.frames[name]
-        link = next((c for c, tgt in t.links.items() if tgt == spec.entity and c in frame.columns), None)
-        if link is None and spec.entity_key in frame.columns:
-            link = spec.entity_key
-        base = _head(snap, name, per_table, link, entity_keys) if link else _head(snap, name, per_table)
-        if base.empty:
-            base = _head(snap, name, per_table)
+        link = _entity_link(snap, spec, name)
+        related = _entity_rows(snap, spec, name, entity_keys)
+        base = (frame if related is None or related.empty else related).head(int(per_table)).copy()
         if base.empty:
             continue
         protected = {t.time, *(c for c in (t.key, link, *t.links) if c)}

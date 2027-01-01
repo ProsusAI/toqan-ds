@@ -54,6 +54,17 @@ def _safe_set_extreme(df: pd.DataFrame, col: str, extreme_value: float) -> None:
     df[col] = float(extreme_value)
 
 
+def _utc_naive(ts) -> pd.Timestamp:
+    ts = pd.Timestamp(ts)
+    return ts if ts.tzinfo is None else ts.tz_convert("UTC").tz_localize(None)
+
+
+def _in_column_tz(ts: pd.Timestamp, column: pd.Series) -> pd.Timestamp:
+    """Express a UTC-naive ``ts`` as the same instant in the time zone of ``column``."""
+    tz = column.dtype.tz if isinstance(column.dtype, pd.DatetimeTZDtype) else None
+    return ts if tz is None else ts.tz_localize("UTC").tz_convert(tz)
+
+
 def plant_future_rows(
     snap: Snapshot,
     spec: TaskSpec,
@@ -64,7 +75,7 @@ def plant_future_rows(
 ) -> int:
     """Plant extreme synthetic events at ``cutoff``, ``cutoff + 1s``, ``+1d``, ``+15d`` (plus late parents)."""
     planted = 0
-    cutoff = pd.Timestamp(cutoff)
+    cutoff = _utc_naive(cutoff)
     for name, t in snap.spec.tables.items():
         if t.static:
             continue
@@ -78,14 +89,10 @@ def plant_future_rows(
         if base.empty:
             continue
         protected = {t.time, *(c for c in (t.key, link, *t.links) if c)}
-        t_tz = frame[t.time].dtype.tz if isinstance(frame[t.time].dtype, pd.DatetimeTZDtype) else None
         rows = []
         for offset in FUTURE_OFFSETS:
             copy = base.copy()
-            ts_val = cutoff + offset
-            if t_tz is not None and ts_val.tzinfo is None:
-                ts_val = ts_val.tz_localize(t_tz)
-            copy[t.time] = ts_val
+            copy[t.time] = _in_column_tz(cutoff + offset, frame[t.time])
             for col in copy.select_dtypes("number").columns:
                 if col not in protected:
                     _safe_set_extreme(copy, col, extreme_value)
@@ -105,11 +112,7 @@ def plant_future_rows(
             if len(ref_vals) > 0:
                 matched_p = parent_df[parent_df[p.key] == ref_vals[0]].head(1).copy()
                 if not matched_p.empty:
-                    p_tz = parent_df[p.time].dtype.tz if isinstance(parent_df[p.time].dtype, pd.DatetimeTZDtype) else None
-                    p_ts = cutoff + pd.Timedelta(seconds=1)
-                    if p_tz is not None and p_ts.tzinfo is None:
-                        p_ts = p_ts.tz_localize(p_tz)
-                    matched_p[p.time] = p_ts
+                    matched_p[p.time] = _in_column_tz(cutoff + pd.Timedelta(seconds=1), parent_df[p.time])
                     p_prot = {p.time, p.key, *p.links}
                     for pcol in matched_p.select_dtypes("number").columns:
                         if pcol not in p_prot:
@@ -124,11 +127,7 @@ def plant_future_rows(
             else:
                 new_id = f"__late_{parent}_0"
             new_parent[p.key] = new_id
-            p_tz = parent_df[p.time].dtype.tz if isinstance(parent_df[p.time].dtype, pd.DatetimeTZDtype) else None
-            p_ts = cutoff + pd.Timedelta(seconds=1)
-            if p_tz is not None and p_ts.tzinfo is None:
-                p_ts = p_ts.tz_localize(p_tz)
-            new_parent[p.time] = p_ts
+            new_parent[p.time] = _in_column_tz(cutoff + pd.Timedelta(seconds=1), parent_df[p.time])
             p_prot = {p.time, p.key, *p.links}
             for pcol in new_parent.select_dtypes("number").columns:
                 if pcol not in p_prot:
@@ -136,10 +135,7 @@ def plant_future_rows(
             snap.frames[parent] = pd.concat([snap.frames[parent], new_parent], ignore_index=True)
             child = base.head(1).copy()
             child[col] = new_id
-            c_ts = cutoff + pd.Timedelta(seconds=1)
-            if t_tz is not None and c_ts.tzinfo is None:
-                c_ts = c_ts.tz_localize(t_tz)
-            child[t.time] = c_ts
+            child[t.time] = _in_column_tz(cutoff + pd.Timedelta(seconds=1), frame[t.time])
             snap.frames[name] = pd.concat([snap.frames[name], child], ignore_index=True)
             planted += 2
     return planted

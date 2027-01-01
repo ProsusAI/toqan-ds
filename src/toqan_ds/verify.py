@@ -97,7 +97,7 @@ def verify_no_future_leakage(
         return LeakageCheckResult(passed=True, cutoffs_checked=[], planted_rows=0, changed_columns=[], details=[])
 
     if cutoffs is not None:
-        chosen = [pd.Timestamp(c) for c in cutoffs]
+        chosen = [G._utc_naive(c) for c in cutoffs]
     else:
         idxs = sorted({0, len(uniq) // 2, len(uniq) - 1})
         chosen = [uniq[i] for i in idxs]

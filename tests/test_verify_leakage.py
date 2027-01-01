@@ -110,6 +110,34 @@ def test_leakage_canary_catches_exact_cutoff_and_future_leak(ecommerce_fixture):
         )
 
 
+def _qty_before(op):
+    """Sum of ``qty`` per example over orders whose UTC time is ``op`` the cutoff."""
+
+    def build(sub: pd.DataFrame, tbls: dict[str, pd.DataFrame]) -> pd.DataFrame:
+        times = pd.to_datetime(tbls["orders"]["order_time"], utc=True).dt.tz_localize(None)
+        joined = sub.merge(tbls["orders"].assign(order_time=times), on="customer_id")
+        visible = joined[op(joined["order_time"], joined["cutoff"])]
+        qty = sub["row_id"].map(visible.groupby("row_id")["qty"].sum()).fillna(0.0)
+        return pd.DataFrame({"row_id": sub["row_id"].to_numpy(), "qty": qty.to_numpy()})
+
+    return build
+
+
+@pytest.mark.parametrize("tz", ["UTC", "Europe/Amsterdam", "Asia/Kolkata", "America/New_York"])
+def test_leakage_canary_plants_rows_at_the_utc_cutoff_for_any_time_zone(tz):
+    ex = pd.DataFrame({"row_id": [0, 1], "customer_id": [1, 2], "cutoff": pd.Timestamp("2025-03-01")})
+    times = pd.to_datetime(["2025-02-01 12:00", "2025-02-02 12:00"]).tz_localize("UTC").tz_convert(tz)
+    orders = pd.DataFrame({"order_id": [1, 2], "customer_id": [1, 2], "order_time": times, "qty": [1.0, 2.0]})
+    kwargs = dict(cutoff_column="cutoff", time_columns={"orders": "order_time"}, entity_key="customer_id")
+
+    assert verify_no_future_leakage(_qty_before(pd.Series.lt), ex, {"orders": orders}, **kwargs).passed
+    assert not verify_no_future_leakage(_qty_before(pd.Series.le), ex, {"orders": orders}, **kwargs).passed
+    aware = [pd.Timestamp("2025-03-01", tz="UTC").tz_convert(tz)]
+    assert not verify_no_future_leakage(
+        _qty_before(pd.Series.le), ex, {"orders": orders}, cutoffs=aware, **kwargs
+    ).passed
+
+
 def test_blocking_gates_exclude_noisy_model_gates():
     from toqan_ds.sql_agent import gates as G
     from toqan_ds.verify import BLOCKING_GATES
